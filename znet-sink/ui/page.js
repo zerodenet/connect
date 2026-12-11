@@ -682,8 +682,6 @@
             total_bytes: usage.total_bytes,
             expire_at_unix_ms: usage.expire_at_unix_ms,
             checked_at: checkedAt,
-            ...(typeof usage.plan_name === 'string' && usage.plan_name.trim() ? {plan_name: usage.plan_name.trim()} : {}),
-            ...(Number.isSafeInteger(usage.reset_at_unix_ms) && usage.reset_at_unix_ms > 0 ? {reset_at_unix_ms: usage.reset_at_unix_ms} : {}),
           }).catch(() => {});
           await sourceStatePut('subscription/usage_checked_at', checkedAt).catch(() => {});
           await sourceStatePut('subscription/usage_error', null).catch(() => {});

@@ -185,9 +185,6 @@ export function buildOverviewWidget({sources, parseStored, sourceStateKey, nowUn
     : undefined;
 
   const rows = [];
-  if (typeof usage?.plan_name === 'string' && usage.plan_name.trim()) {
-    rows.push({label: '当前套餐', value: usage.plan_name.trim()});
-  }
   if (usage) {
     const daysLeft = now > 0 ? Math.ceil((usage.expire_at_unix_ms - now) / DAY_MS) : null;
     const expiryValue = expired
@@ -200,9 +197,6 @@ export function buildOverviewWidget({sources, parseStored, sourceStateKey, nowUn
       value: expiryValue,
       tone: expired ? 'danger' : daysLeft !== null && daysLeft <= 7 ? 'warning' : 'neutral',
     });
-    if (Number.isSafeInteger(usage.reset_at_unix_ms) && (now === 0 || usage.reset_at_unix_ms > now)) {
-      rows.push({label: '下次重置', value: formatUtcDate(usage.reset_at_unix_ms)});
-    }
   } else {
     rows.push({label: '已关联订阅', value: primary.binding.name || primary.binding.remote_subscription_id});
   }

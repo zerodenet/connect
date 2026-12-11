@@ -255,8 +255,6 @@ export function scheduledSync(sourceId, kind, context) {
           total_bytes: usage.total_bytes,
           expire_at_unix_ms: usage.expire_at_unix_ms,
           checked_at: nowUnixMs,
-          ...(typeof usage.plan_name === 'string' && usage.plan_name.trim() ? {plan_name: usage.plan_name.trim()} : {}),
-          ...(Number.isSafeInteger(usage.reset_at_unix_ms) && usage.reset_at_unix_ms > 0 ? {reset_at_unix_ms: usage.reset_at_unix_ms} : {}),
         });
         setState('subscription/usage_checked_at', nowUnixMs);
         setState('subscription/usage_error', null);

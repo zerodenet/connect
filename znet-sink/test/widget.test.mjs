@@ -47,7 +47,6 @@ test('widget.overview renders quota progress, expiry, and unread message deep-li
         total_bytes: 100 * gib,
         expire_at_unix_ms: expire,
         checked_at: now - 60_000,
-        plan_name: '全球高速 Pro',
       }),
       'source/src-1/messages/summary': encodeState({
         checked_at: now - 30_000,
@@ -71,9 +70,8 @@ test('widget.overview renders quota progress, expiry, and unread message deep-li
   assert.equal(data.metrics[0].value, '65.0 GiB');
   assert.equal(data.metrics[1].label, '未读消息');
   assert.equal(data.metrics[1].value, '2 条');
-  assert.equal(data.rows[0].label, '当前套餐');
-  assert.equal(data.rows[0].value, '全球高速 Pro');
-  assert.match(data.rows[1].value, /剩 15 天/);
+  assert.equal(data.rows[0].label, '到期时间');
+  assert.match(data.rows[0].value, /剩 15 天/);
   assert.equal(data.updatedAtUnixMs, now - 30_000);
   assert.deepEqual(data.action, {
     label: '查看消息',
