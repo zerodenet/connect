@@ -1,4 +1,5 @@
 import {scheduledSync} from './background.mjs';
+import {buildOverviewWidget} from './widget.mjs';
 
 export default function connectComponent() {
   const input = globalThis.pluginInput ?? {};
@@ -127,6 +128,14 @@ export default function connectComponent() {
   if (invocation.action === 'status.get' || invocation.action === 'diagnostics.run') {
     return envelope(status());
   }
+  if (invocation.action === 'widget.overview') {
+    return envelope(buildOverviewWidget({
+      sources,
+      parseStored,
+      sourceStateKey,
+      nowUnixMs: Number(invocation.now_unix_ms),
+    }));
+  }
   if (invocation.action === 'authorization.password') {
     const payload = invocation.payload ?? {};
     if (!configured) {
@@ -142,8 +151,8 @@ export default function connectComponent() {
     const source = sources.find((candidate) => candidate.id === invocation.payload?.source_id);
     if (!source) return envelope({ok: false, code: 'source_not_found', message: '来源不存在。'});
     return envelope({ok: true, status: status()}, Object.fromEntries([
-      'device/identity', 'session/metadata', 'subscription/binding', 'subscription/usage_error',
-      'subscription/usage_checked_at', 'messages/summary',
+      'device/identity', 'session/metadata', 'subscription/binding', 'subscription/usage',
+      'subscription/usage_error', 'subscription/usage_checked_at', 'messages/summary',
     ].map((suffix) => [sourceStateKey(source, suffix), null])));
   }
   if (invocation.action === 'lifecycle.host_start') {

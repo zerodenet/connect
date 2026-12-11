@@ -32,8 +32,13 @@ assert sink["runtime"] == "javascript-module-v1"
 assert sink_app["plugin_id"] == sink["plugin_id"]
 assert sink_app["components"][0]["entry"] == "components/provider-source/index.mjs"
 assert (ROOT / "znet-sink/src/background.mjs").is_file()
+assert (ROOT / "znet-sink/src/widget.mjs").is_file()
 assert sink_app["pages"][0]["styles"] == ["ui/manage/style.css"]
 assert sink_app["pages"][0]["scripts"] == ["ui/manage/page.js"]
+assert len(sink_app.get("widgets", [])) == 1
+assert sink_app["widgets"][0]["id"] == "connect-overview"
+assert sink_app["widgets"][0]["component_id"] == "provider-source"
+assert sink_app["widgets"][0]["action"] == "widget.overview"
 assert zboard["files"] == {}
 assert {Path(item["path"]).suffix for item in release["artifacts"]} == {".zbplugin", ".zspkg"}
 zboard_platforms = set(zboard["components"]["server"]["executables"])
@@ -64,7 +69,10 @@ assert zboard_pages == {
 assert set(targets["znet-sink"]["capabilities"]) == {
     request["capability"] for request in sink["required"] + sink["optional"]
 }
-assert set(targets["znet-sink"]["surfaces"]) == {"znet-sink.ui.management.v1"}
+assert set(targets["znet-sink"]["surfaces"]) == {
+    "znet-sink.ui.management.v1",
+    "znet-sink.ui.widget.v1",
+}
 assert (ROOT / "znet-sink/ui/management.html").is_file()
 assert (ROOT / "znet-sink/ui/style.css").is_file()
 assert (ROOT / "znet-sink/ui/page.js").is_file()

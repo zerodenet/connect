@@ -20,5 +20,16 @@
       "scripts": ["ui/manage/page.js"]
     }
   ],
+  "widgets": [
+    {
+      "id": "connect-overview",
+      "title": "Connect 订阅与消息",
+      "description": "在概览仪表盘展示 Connect 托管订阅的剩余流量、到期时间与未读服务消息",
+      "component_id": "provider-source",
+      "action": "widget.overview",
+      "span": "third",
+      "refresh_interval_seconds": 60
+    }
+  ],
   "files": {}
 }

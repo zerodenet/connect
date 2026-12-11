@@ -104,7 +104,8 @@
         "host": "znet-sink",
         "package_id": "org.zerodenet.connect.znet-sink",
         "surfaces": [
-          "znet-sink.ui.management.v1"
+          "znet-sink.ui.management.v1",
+          "znet-sink.ui.widget.v1"
         ],
         "capabilities": [
           "network.configured.request",

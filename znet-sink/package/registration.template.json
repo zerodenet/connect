@@ -20,7 +20,8 @@
     "metadata_asset": "marketplace-entry.json"
   },
   "surfaces": [
-    "znet-sink.ui.management.v1"
+    "znet-sink.ui.management.v1",
+    "znet-sink.ui.widget.v1"
   ],
   "capabilities": [
     "network.configured.request",

@@ -676,7 +676,16 @@
             remoteSubscriptionId: subscriptionId,
             usage: {usedBytes: usage.used_bytes, totalBytes: usage.total_bytes, expireAtUnixMs: usage.expire_at_unix_ms},
           });
-          await sourceStatePut('subscription/usage_checked_at', Date.now()).catch(() => {});
+          const checkedAt = Date.now();
+          await sourceStatePut('subscription/usage', {
+            used_bytes: usage.used_bytes,
+            total_bytes: usage.total_bytes,
+            expire_at_unix_ms: usage.expire_at_unix_ms,
+            checked_at: checkedAt,
+            ...(typeof usage.plan_name === 'string' && usage.plan_name.trim() ? {plan_name: usage.plan_name.trim()} : {}),
+            ...(Number.isSafeInteger(usage.reset_at_unix_ms) && usage.reset_at_unix_ms > 0 ? {reset_at_unix_ms: usage.reset_at_unix_ms} : {}),
+          }).catch(() => {});
+          await sourceStatePut('subscription/usage_checked_at', checkedAt).catch(() => {});
           await sourceStatePut('subscription/usage_error', null).catch(() => {});
           return null;
         } catch (error) {
@@ -1340,6 +1349,12 @@
             await selectSource(source);
             await refreshStatus();
             showView('account');
+          }
+        } else if (initialNavigation?.route?.startsWith('overview.')) {
+          const source = sources.find(item => item.id === initialNavigation.route.slice('overview.'.length));
+          if (source) {
+            await selectSource(source);
+            await openActiveSource();
           }
         }
       })();
