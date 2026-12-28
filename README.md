@@ -38,8 +38,7 @@ subscription application/manual refresh, read-only messages, and the same renewa
 message chain under host-owned scheduled tasks. The current signed client package requires
 `persistent_secret_compare_exchange`, `storage_compare_exchange`, `crypto_random` and a
 non-creating device key lookup. Upgrade ZNet Sink before installing
-this package. Local cross-host tests use the updated SDK. The previous committed host evidence
-does not cover these capabilities. See [session recovery](znet-sink/README.md#session-recovery).
+this package. The [verified host revisions](zboard/release-readiness.json) include these capabilities. See [session recovery](znet-sink/README.md#session-recovery).
 
 See [the clean-host capability audit](docs/clean-host-capability-audit.md) for the host boundary and
 [the plugin capability status](docs/plugin-capability-status.md) for what Connect itself already

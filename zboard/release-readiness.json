@@ -1,5 +1,5 @@
 {
-  "accepted": false,
+  "accepted": true,
   "checks": [
     "host_apis",
     "server_runtime",
@@ -8,16 +8,15 @@
     "message_synchronization",
     "client_e2e"
   ],
-  "blocked_reason": "The recorded ZNet Sink baseline predates persistent_secret_compare_exchange, storage_compare_exchange, crypto_random, non-creating key lookup and the updated VM. Repeat package probes and installed-host acceptance on committed hosts supporting all required SDK methods.",
   "host_source_changes": false,
   "host_baselines": {
     "znet-sink": {
-      "commit": "43149e4e8d3cf945f7727168d1d63af60d93dd0c",
+      "commit": "7a32111f5ecb4a83fdd9e2ff92739e82f641ee4b",
       "clean": true,
       "package_probe": "passed"
     },
     "zboard": {
-      "commit": "2fb91afcde8d15a91ed2ec3da88f661b85088a2d",
+      "commit": "8f573571b66f80b4af2525519b66aa4a1ba3bf99",
       "clean": true,
       "package_probe": "passed"
     }
@@ -30,5 +29,7 @@
     "znet_installed_package": "make acceptance-znet",
     "management_flow": "make acceptance-management",
     "cross_host": "make acceptance-cross-host"
-  }
+  },
+  "tested_source_commit": "d253ffade31297a65b0d646b410b8d667f144a61",
+  "test_platform": "darwin-amd64"
 }

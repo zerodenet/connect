@@ -1,7 +1,6 @@
 # Connect plugin capability status
 
-The current plugin requires a committed ZNet Sink host with atomic vault replacement.
-Existing acceptance results below cover the earlier baseline only.
+The results below apply to the [accepted host revisions](../zboard/release-readiness.json).
 
 | Capability | Connect-owned implementation | Clean-host status | Delivery status |
 | --- | --- | --- | --- |
@@ -12,8 +11,8 @@ Existing acceptance results below cover the earlier baseline only.
 | Provider messages and unread notification deduplication | implemented for explicit refresh and scheduled sync | read-only message projection available | accepted |
 | Progressive client management UI | implemented; no polling loop, direct browser network call, or persisted password | signed page uses typed host capabilities | accepted |
 | ZBoard account/admin pages | implemented as declared plugin pages using the page bridge | lifecycle and actor context are host governed | accepted |
-| Scheduled renewal/synchronization | shared rotation, device recovery and conditional binding | requires updated vault, state and crypto methods | local acceptance only |
-| Signed package generation | implemented and independently verified | new host baselines required | pending |
+| Scheduled renewal/synchronization | shared rotation, device recovery and conditional binding | verified vault, state and crypto methods | accepted |
+| Signed package generation | implemented and independently verified | accepted host baselines | accepted |
 
 Current local verification is `make check`: Go domain/runtime tests, Rust wire conformance, Node
 adapter/UI tests, repository boundary checks, and diff validation. Installed-host acceptance is

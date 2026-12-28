@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: zerodenet/znet-sink
-          ref: e8bd721fa4b5e752de4fe205ca46cec0c5fdb3e1
+          ref: 7a32111f5ecb4a83fdd9e2ff92739e82f641ee4b
           path: .release-tools/znet-sink
           persist-credentials: false
 
