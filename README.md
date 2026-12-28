@@ -66,3 +66,8 @@ in this repository. `make dev VERSION=0.0.2-dev.YYYYMMDDHHMM` builds and indepen
 ZBoard packages plus one ZNet Sink package only when `zboard/release-readiness.json` records the
 accepted committed host baselines. Publication still requires a release tag and a successful GitHub
 workflow; a local build alone is not a published Connect release.
+
+For a provider-only dev release use `make dev VERSION=0.0.2-dev.YYYYMMDDHHMM.zboard`.
+Push the matching `v0.0.2-dev.YYYYMMDDHHMM.zboard` tag to publish the five signed ZBoard
+packages, checksums and a marketplace entry targeting only ZBoard. This path skips the desktop
+packager and keeps existing ZNet Sink releases available. The timestamp is UTC.

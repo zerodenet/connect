@@ -33,6 +33,7 @@ jobs:
           node-version: "22"
 
       - name: Check out the pinned ZNet Sink package tool
+        if: ${{ !endsWith(github.ref_name, '.zboard') }}
         uses: actions/checkout@v4
         with:
           repository: zerodenet/znet-sink
@@ -44,6 +45,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache package tool compilation
+        if: ${{ !endsWith(github.ref_name, '.zboard') }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: .release-tools/znet-sink/src-tauri -> target
@@ -54,8 +56,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          if [[ ! "$version" =~ ^0\.0\.(1|2)-dev\.[0-9]{12}$ ]]; then
-            echo "tag must match v0.0.1-dev.YYYYMMDDHHMM or v0.0.2-dev.YYYYMMDDHHMM" >&2
+          if [[ ! "$version" =~ ^0\.0\.(1-dev\.[0-9]{12}|2-dev\.[0-9]{12}(\.zboard)?)$ ]]; then
+            echo "tag must match v0.0.1-dev.YYYYMMDDHHMM or v0.0.2-dev.YYYYMMDDHHMM[.zboard]" >&2
             exit 1
           fi
           published_at=$(date -u -d "@$(git show -s --format=%ct HEAD)" +%Y-%m-%dT%H:%M:%SZ)
@@ -90,11 +92,15 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum \
-            org.zerodenet.connect.zboard-*.zbplugin \
-            org.zerodenet.connect.znet-sink-*.zspkg \
-            marketplace-entry.json \
-            znet-sink-release-*.json > SHA256SUMS
+          assets=(org.zerodenet.connect.zboard-*.zbplugin marketplace-entry.json)
+          if [[ "$GITHUB_REF_NAME" == *.zboard ]]; then
+            test "${#assets[@]}" -eq 6
+            test "$(find . -type f | wc -l)" -eq 6
+            jq -e '[.release.targets[].host] == ["zboard"]' marketplace-entry.json
+          else
+            assets+=(org.zerodenet.connect.znet-sink-*.zspkg znet-sink-release-*.json)
+          fi
+          sha256sum "${assets[@]}" > SHA256SUMS
 
       - name: Retain workflow artifacts
         uses: actions/upload-artifact@v4
@@ -118,6 +124,11 @@ jobs:
           mapfile -t assets < <(find dist -maxdepth 1 -type f \( \
             -name '*.zbplugin' -o -name '*.zspkg' -o -name '*.json' -o -name 'SHA256SUMS' \
           \) -print | sort)
+          if [[ "$VERSION" == *.zboard ]]; then
+            notes="ZBoard only. Improves Connect session renewal and subscription recovery. Existing ZNet Sink installations keep their current Connect package. No desktop update is required to install this provider."
+          else
+            notes="Signed Connect packages for ZBoard and ZNet Sink. Check host capability requirements before upgrading the desktop plugin."
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
           else
@@ -125,10 +136,11 @@ jobs:
               --verify-tag \
               --prerelease \
               --title "Connect $VERSION" \
-              --notes "Fixes device authorization failures caused by concurrent session writes. Includes account information, subscription usage and expiry, subscription reselection, host logging, and background synchronization. Signed packages for ZBoard and ZNet Sink; replaces the retired v0.0.2-dev.202609201155 release."
+              --notes "$notes"
           fi
 
       - name: Retire the known broken development release
+        if: ${{ !endsWith(github.ref_name, '.zboard') }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release.outputs.version }}

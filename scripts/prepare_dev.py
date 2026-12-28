@@ -8,7 +8,7 @@ import shutil
 from prepare_znet_app import stage as stage_znet_app
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = re.compile(r"(?:0\.0\.1(?:-dev\.[0-9]{12})?|0\.0\.2-dev\.[0-9]{12})")
+VERSION = re.compile(r"(?:0\.0\.1(?:-dev\.[0-9]{12})?|0\.0\.2-dev\.[0-9]{12}(?:\.zboard)?)")
 
 
 def load(relative):
@@ -18,6 +18,14 @@ def load(relative):
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def release_spec(zboard_only):
+    release = load("marketplace/release-build.template.json")
+    if zboard_only:
+        release["artifacts"] = [item for item in release["artifacts"] if item["path"].endswith(".zbplugin")]
+        release["host_versions"] = {"zboard": release["host_versions"]["zboard"]}
+    return release
 
 
 def main():
@@ -88,14 +96,16 @@ def main():
         }
         write(zboard_root / "manifest.json", platform_manifest)
 
-    stage_znet_app(build / "znet-sink", args.version)
-    sink_registration = load("znet-sink/package/registration.template.json")
-    sink_registration["publisher"]["public_key"] = args.public_key
-    write(build / "znet-sink-registration.json", sink_registration)
+    zboard_only = args.version.endswith(".zboard")
+    if not zboard_only:
+        stage_znet_app(build / "znet-sink", args.version)
+        sink_registration = load("znet-sink/package/registration.template.json")
+        sink_registration["publisher"]["public_key"] = args.public_key
+        write(build / "znet-sink-registration.json", sink_registration)
 
     listing = load("marketplace/product-registration.template.json")
     listing["publisher"]["public_key"] = args.public_key
-    release = load("marketplace/release-build.template.json")
+    release = release_spec(zboard_only)
     release.update({
         "publisher": listing["publisher"],
         "source_commit": args.source_commit,

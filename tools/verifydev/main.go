@@ -106,14 +106,20 @@ type sinkApplication struct {
 
 func main() {
 	if len(os.Args) < 5 {
-		fatal(errors.New("usage: verifydev PUBLIC_KEY ZNET_SINK_PACKAGE VERSION ZBOARD_PACKAGE..."))
+		fatal(errors.New("usage: verifydev PUBLIC_KEY (ZNET_SINK_PACKAGE|--zboard-only) VERSION ZBOARD_PACKAGE..."))
 	}
 	key, err := readPublicKey(os.Args[1])
 	if err != nil {
 		fatal(err)
 	}
-	if err := verifySink(os.Args[2], os.Args[3], key); err != nil {
-		fatal(fmt.Errorf("verify ZNet Sink package: %w", err))
+	zboardOnly := os.Args[2] == "--zboard-only"
+	if zboardOnly != strings.HasSuffix(os.Args[3], ".zboard") {
+		fatal(errors.New("ZBoard-only verification requires a .zboard version and --zboard-only"))
+	}
+	if !zboardOnly {
+		if err := verifySink(os.Args[2], os.Args[3], key); err != nil {
+			fatal(fmt.Errorf("verify ZNet Sink package: %w", err))
+		}
 	}
 	seen := map[string]bool{}
 	for _, path := range os.Args[4:] {
@@ -131,7 +137,7 @@ func main() {
 			fatal(fmt.Errorf("missing ZBoard platform package: %s", platform))
 		}
 	}
-	fmt.Println("verified both package signatures, identities, versions, and payload digests")
+	fmt.Println("verified release package signatures, identities, versions, and payload digests")
 }
 
 func readPublicKey(path string) (ed25519.PublicKey, error) {

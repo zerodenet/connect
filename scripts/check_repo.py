@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from generate_marketplace_entry import validate_sink_surfaces
+from prepare_dev import VERSION, release_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,6 +46,14 @@ assert sink_app["widgets"][0]["id"] == "connect-overview"
 assert sink_app["widgets"][0]["component_id"] == "provider-source"
 assert sink_app["widgets"][0]["action"] == "widget.overview"
 assert zboard["files"] == {}
+assert VERSION.fullmatch("0.0.2-dev.202612280845.zboard")
+assert not VERSION.fullmatch("0.0.1.zboard")
+assert not VERSION.fullmatch("0.0.2-dev.202612280845.zboard.extra")
+provider = release_spec(True)
+assert set(provider["host_versions"]) == {"zboard"}
+assert len(provider["artifacts"]) == 5
+assert all(item["path"].endswith(".zbplugin") for item in provider["artifacts"])
+assert release_spec(False) == release
 assert {Path(item["path"]).suffix for item in release["artifacts"]} == {".zbplugin", ".zspkg"}
 zboard_platforms = set(zboard["components"]["server"]["executables"])
 zboard_artifacts = {
