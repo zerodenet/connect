@@ -5,11 +5,25 @@ mod tests {
     use znet_sink_plugin_sdk::Method;
 
     #[test]
-    fn clean_host_sdk_exposes_managed_subscription_metadata_update() {
-        assert_eq!(
-            serde_json::to_string(&Method::SubscriptionMetadataUpdate).unwrap(),
-            "\"subscription_metadata_update\""
-        );
+    fn clean_host_sdk_exposes_required_methods() {
+        for (method, expected) in [
+            (Method::CryptoRandom, "crypto_random"),
+            (Method::StorageCompareExchange, "storage_compare_exchange"),
+            (
+                Method::SubscriptionMetadataUpdate,
+                "subscription_metadata_update",
+            ),
+            (
+                Method::SubscriptionSyncComplete,
+                "subscription_sync_complete",
+            ),
+            (
+                Method::PersistentSecretCompareExchange,
+                "persistent_secret_compare_exchange",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(method).unwrap(), expected);
+        }
     }
 
     #[test]

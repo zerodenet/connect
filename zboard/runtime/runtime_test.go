@@ -279,7 +279,7 @@ func TestProviderRuntimeAuthorizationProjectionRenewalAndReplay(t *testing.T) {
 	}
 	afterRevokeCall := client.seal(t, "subscriptions.list", protocolv1.Authorization{Kind: "access", Credential: renewed.Access}, map[string]any{})
 	afterRevoke := openCall(t, client, afterRevokeCall, callHTTP(t, runtime, afterRevokeCall))
-	if afterRevoke.Status != "error" || afterRevoke.Error == nil || afterRevoke.Error.Code != "unauthorized" {
+	if afterRevoke.Status != "error" || afterRevoke.Error == nil || afterRevoke.Error.Code != "authorization_revoked" {
 		t.Fatalf("revoked device retained access: %#v", afterRevoke)
 	}
 	safeReplayCount := 0
@@ -363,5 +363,85 @@ func TestConfigRejectsNonOriginAndUnknownFields(t *testing.T) {
 	valid, _, err := normalizeConfig([]byte(`{"enabled":true,"provider_id":"https://panel.example"}`))
 	if err != nil || !reflect.DeepEqual(valid, runtimeConfig{Enabled: true, ProviderID: "https://panel.example", DisplayName: "ZBoard"}) {
 		t.Fatalf("valid config: %#v %v", valid, err)
+	}
+}
+
+func TestLostPasswordReplyRecoversAcrossProviderRestartWithoutReusingPassword(t *testing.T) {
+	backend := &memoryStorageBackend{values: map[string]json.RawMessage{}}
+	host := &fakeHost{}
+	runtime := newRuntime()
+	runtime.openStorage = func() (storageClient, error) { return &memoryStorage{backend: backend}, nil }
+	runtime.openHost = func() (hostClient, error) { return host, nil }
+	configRaw := []byte(`{"enabled":true,"provider_id":"https://panel.example","display_name":"Example"}`)
+	if _, err := runtime.ApplyConfig(context.Background(), &pluginv1.ConfigRequest{ConfigJson: configRaw}); err != nil {
+		t.Fatal(err)
+	}
+
+	discoveryResponse, err := runtime.HandleHTTP(context.Background(), &pluginv1.HTTPRequest{RouteId: "capabilities", Method: "GET"})
+	if err != nil || discoveryResponse.Status != 200 {
+		t.Fatalf("discovery: %v %#v", err, discoveryResponse)
+	}
+	var discovery struct {
+		ProviderKey       protocolv1.ProviderKeyStatement `json:"provider_key_statement"`
+		IdentityPublicKey string                          `json:"identity_public_key"`
+		Operations        []string                        `json:"operations"`
+	}
+	if err := json.Unmarshal(discoveryResponse.Body, &discovery); err != nil {
+		t.Fatal(err)
+	}
+	if !containsOperation(discovery.Operations, "subscriptions.usage") {
+		t.Fatal("usage extension missing from declared provider operations")
+	}
+	identityPublic, _ := base64.RawURLEncoding.DecodeString(discovery.IdentityPublicKey)
+	if err := discovery.ProviderKey.Verify(ed25519.PublicKey(identityPublic), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	providerPublic, _ := base64.RawURLEncoding.DecodeString(discovery.ProviderKey.HPKEPublicKey)
+	_, devicePrivate, _ := ed25519.GenerateKey(rand.Reader)
+	client := testClient{devicePrivate: devicePrivate, deviceID: "device-1", sourceID: "source-1", providerKeyID: discovery.ProviderKey.KeyID, providerPublic: providerPublic}
+
+	ticket, _ := randomSecret()
+	next, _ := randomSecret()
+	login := client.seal(t, "authorization.password-resumable", protocolv1.Authorization{Kind: "password", Credential: "correct horse"}, map[string]any{"account": "user@example.com", "device_name": "Laptop", "recovery_token": ticket, "expected_user_id": testPrincipalID})
+	_ = callHTTP(t, runtime, login)
+	if bytes.Contains(backend.values[providerStateKey], []byte(ticket)) {
+		t.Fatal("plaintext ticket in provider storage")
+	}
+	restart := newRuntime()
+	restart.openStorage = runtime.openStorage
+	restart.openHost = runtime.openHost
+	if _, err := restart.ApplyConfig(context.Background(), &pluginv1.ConfigRequest{ConfigJson: configRaw}); err != nil {
+		t.Fatal(err)
+	}
+	resume := func() sealedCall {
+		return client.seal(t, "authorization.resume", protocolv1.Authorization{Kind: "recovery", Credential: ticket}, map[string]any{"recovery_token": next})
+	}
+	recovery := resume()
+	raw := callHTTP(t, restart, recovery)
+	if !bytes.Equal(raw, callHTTP(t, restart, recovery)) {
+		t.Fatal("lost resume reply did not replay exactly")
+	}
+	response := openCall(t, client, recovery, raw)
+	if response.Status != "ok" || host.accountCalls != 1 {
+		t.Fatal("device recovery failed or repeated password authentication")
+	}
+	duplicate := resume()
+	result := openCall(t, client, duplicate, callHTTP(t, restart, duplicate))
+	if result.Error == nil || result.Error.Code != "not_found" {
+		t.Fatal("one-time ticket was reusable")
+	}
+
+	changed := client
+	_, changed.devicePrivate, _ = ed25519.GenerateKey(rand.Reader)
+	for account, want := range map[string]string{testPrincipalID: "reauthorization_required", "wrong": "conflict"} {
+		attempt := changed.seal(t, "authorization.password-resumable", protocolv1.Authorization{Kind: "password", Credential: "correct horse"}, map[string]any{"account": "user@example.com", "device_name": "Laptop", "recovery_token": ticket, "expected_user_id": account})
+		reply := openCall(t, changed, attempt, callHTTP(t, restart, attempt))
+		if reply.Error == nil || reply.Error.Code != want {
+			t.Fatalf("unexpected device recovery decision for %s: want %s", account, want)
+		}
+	}
+	original := client.seal(t, "authorization.resume", protocolv1.Authorization{Kind: "recovery", Credential: next}, map[string]any{"recovery_token": ticket})
+	if response := openCall(t, client, original, callHTTP(t, restart, original)); response.Status != "ok" {
+		t.Fatal("a conflicting login changed the registered device")
 	}
 }

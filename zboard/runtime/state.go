@@ -36,17 +36,19 @@ type hostClient interface {
 }
 
 type sessionRecord struct {
-	ID               string        `json:"id"`
-	UserID           string        `json:"user_id"`
-	DeviceID         string        `json:"device_id"`
-	SourceID         string        `json:"source_id"`
-	DevicePublicKey  string        `json:"device_public_key"`
-	Admin            bool          `json:"admin"`
-	Epochs           domain.Epochs `json:"epochs"`
-	AccessHash       string        `json:"access_hash"`
-	AccessExpiresAt  int64         `json:"access_expires_at"`
-	RenewalHash      string        `json:"renewal_hash"`
-	RenewalExpiresAt int64         `json:"renewal_expires_at"`
+	RecoveryHash      string        `json:"recovery_hash,omitempty"`
+	RecoveryExpiresAt int64         `json:"recovery_expires_at,omitempty"`
+	ID                string        `json:"id"`
+	UserID            string        `json:"user_id"`
+	DeviceID          string        `json:"device_id"`
+	SourceID          string        `json:"source_id"`
+	DevicePublicKey   string        `json:"device_public_key"`
+	Admin             bool          `json:"admin"`
+	Epochs            domain.Epochs `json:"epochs"`
+	AccessHash        string        `json:"access_hash"`
+	AccessExpiresAt   int64         `json:"access_expires_at"`
+	RenewalHash       string        `json:"renewal_hash"`
+	RenewalExpiresAt  int64         `json:"renewal_expires_at"`
 }
 
 type replayRecord struct {

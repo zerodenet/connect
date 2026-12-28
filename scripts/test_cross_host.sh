@@ -61,6 +61,9 @@ python3 "$repo_root/scripts/prepare_znet_app.py" \
   --out "$accept_root/znet-app" --version "$version" \
   --registration-out "$accept_root/znet-registration.json" --public-key "$public_key"
 cargo build --manifest-path "$gui_manifest" -p znet-plugin-sandbox --bin znet-plugin --locked
+# The fixture serves a real signed session with a three-minute deadline.
+# Build the VM test binary before starting that clock on a cold host.
+cargo test --manifest-path "$gui_manifest" --lib --locked --features acceptance-test-utils --no-run
 plugin_target=${CARGO_TARGET_DIR:-"$gui_root/src-tauri/target"}
 "$plugin_target/debug/znet-plugin" pack \
   "$accept_root/znet-app" "$repo_root/.local/publisher.seed" \
@@ -85,19 +88,19 @@ printf '{"Replace":{"%s":"%s"}}\n' \
 publisher_public_key=$(tr -d '\r\n' < "$accept_root/publisher.key.pub")
 (
   cd "$backend_root"
+  # Keep cold Go compilation out of the server readiness deadline.
+  go test -c -mod=mod -modfile="$accept_root/zboard-acceptance.mod" \
+    -overlay="$accept_root/overlay.json" -tags=zboard_connect_installed_acceptance \
+    -o "$accept_root/host.test" ./internal/plugins
+)
+(
+  cd "$backend_root/internal/plugins"
   CONNECT_ZBOARD_PACKAGE="$accept_root/connect.zbplugin" \
   CONNECT_PUBLISHER_PUBLIC_KEY="$publisher_public_key" \
   CONNECT_ACCEPTANCE_READY="$accept_root/bootstrap.json" \
   CONNECT_ACCEPTANCE_STOP="$accept_root/stop" \
   CONNECT_ACCEPTANCE_CA="$accept_root/ca.pem" \
-    go test -mod=mod \
-      -modfile="$accept_root/zboard-acceptance.mod" \
-      -overlay="$accept_root/overlay.json" \
-      -tags=zboard_connect_installed_acceptance \
-      ./internal/plugins \
-      -run '^TestConnectInstalledHostServer$' \
-      -count=1 \
-      -v
+    "$accept_root/host.test" -test.run '^TestConnectInstalledHostServer$' -test.count=1 -test.v
 ) > "$accept_root/zboard-server.log" 2>&1 &
 server_pid=$!
 
@@ -118,10 +121,11 @@ done
 
 ZNET_EXTERNAL_PLUGIN_PACKAGE="$accept_root/connect.zspkg" \
 ZNET_EXTERNAL_PLUGIN_ID="org.zerodenet.connect.znet-sink" \
+ZNET_EXTERNAL_PLUGIN_MANAGED_ACCEPTANCE=1 \
 ZNET_EXTERNAL_PLUGIN_BOOTSTRAP="$accept_root/bootstrap.json" \
 ZNET_EXTERNAL_PLUGIN_CA="$accept_root/ca.pem" \
   cargo test --manifest-path "$gui_manifest" \
-    --features acceptance-test-utils \
+    --lib --locked --features acceptance-test-utils \
     external_local_package_import_runs_in_vm_when_requested \
     -- --nocapture
 

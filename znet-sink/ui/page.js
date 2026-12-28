@@ -1,4 +1,5 @@
     (() => {
+      /* shared-session */
       const component = 'provider-source';
       const initialNavigation = znetPlugin.navigation?.initial?.() || null;
       const views = ['sources', 'source', 'service', 'account', 'subscriptions', 'complete', 'diagnostics'];
@@ -243,17 +244,22 @@
         {taskId: `connect-usage-${source.id}`, action: `usage.${source.id}`},
         {taskId: `connect-messages-${source.id}`, action: `messages.${source.id}`},
       ];
-      const ensureScheduledSync = async () => {
+      const ensureScheduledSync = async (confirmed = []) => {
         const intervalSeconds = sourceSyncInterval(activeSource);
         const tasks = await sdk('tasks.schedule', 'self', 'schedule_list', {}, 65536);
+        let uncertain = false;
         for (const {taskId, action} of sourceTasks(activeSource)) {
           const existing = tasks.find(task => task.taskId === taskId);
           if (intervalSeconds === 0) {
             if (existing) await sdk('tasks.schedule', 'self', 'schedule_delete', {taskId}, 65536);
-          } else if (existing?.intervalSeconds !== intervalSeconds || existing.action !== action) {
+          } else if (existing?.lastAttempt?.state === 'unconfirmed' && !confirmed.includes(action.split('.')[0])) {
+            uncertain = true;
+          } else if (existing?.lastAttempt?.state === 'unconfirmed' ||
+                     existing?.intervalSeconds !== intervalSeconds || existing.action !== action) {
             await sdk('tasks.schedule', 'self', 'schedule_put', {taskId, action, intervalSeconds}, 65536);
           }
         }
+        return uncertain;
       };
 
       function validateSources(nextSources) {
@@ -336,6 +342,7 @@
           open.setAttribute('data-variant', 'outline');
           open.textContent = '管理来源';
           open.addEventListener('click', () => {
+            if (requestInFlight) return;
             statusGeneration++;
             notice('');
             selectSource(source);
@@ -387,11 +394,7 @@
         try { body = JSON.parse(response.body); }
         catch { throw new Error(`服务返回了无法识别的响应（HTTP ${response.status}）。`); }
         if (response.status < 200 || response.status >= 300) {
-          const error = new Error(body.error === 'communication_disabled'
-            ? '来源已保存，但 ZBoard 尚未启用 Connect。请在 ZBoard 的“客户端通信”设置中启用后重试。'
-            : `服务拒绝了请求：${body.error || `HTTP ${response.status}`}`);
-          error.connectCode = body.error;
-          throw error;
+          throw httpFailure(response.status, body?.error);
         }
         return body;
       }
@@ -457,21 +460,33 @@
         return providerCapabilities;
       }
 
-      async function deviceIdentity() {
+      async function deviceIdentity(interactive = false) {
         const keyName = activeSource.device_key_name || `connect-device-${activeSource.id}`;
-        const key = await sdk('crypto.device.use', 'self', 'crypto_key_generate', {keyName});
         let identity = await sourceStateGet('device/identity');
-        if (!identity) {
-          identity = {device_id: `device-${bytesToHex(randomBytes(16))}`, source_id: activeSource.id};
-          await sourceStatePut('device/identity', identity);
+        let key = await sdk('crypto.device.use','self','crypto_key_generate',{keyName,existingOnly:true});
+        const publicKey = key && base64Url(fromStandardBase64(key.publicKeyBase64));
+        if (identity && (!key || (identity.public_key && identity.public_key !== publicKey))) {
+          if (!interactive) {
+            showView('account');
+            throw sessionError('device_key_missing','本机设备密钥已丢失或变更，请登录并重新登记设备。');
+          }
+          if (!confirm('本机密钥已丢失或变更。是否以新设备重新登记并保留原订阅？旧设备可在服务端撤销。')) throw sessionConflict();
+          identity = null;
         }
-        return {...identity, public_key: base64Url(fromStandardBase64(key.publicKeyBase64))};
+        if (!identity && !interactive) throw sessionConflict();
+        if (!key) key = await sdk('crypto.device.use','self','crypto_key_generate',{keyName});
+        if (!identity || !identity.public_key) {
+          identity = {...(identity || {device_id:`device-${bytesToHex(randomBytes(16))}`,source_id:activeSource.id}),
+            public_key:base64Url(fromStandardBase64(key.publicKeyBase64))};
+          await sourceStatePut('device/identity',identity);
+        }
+        return identity;
       }
 
-      async function exchange(operation, authorization, body) {
+      async function prepareExchange(operation, authorization, body) {
         const capabilities = providerCapabilities || await loadCapabilities();
         const identity = await atStage('准备设备身份', deviceIdentity);
-        const responseKey = await atStage('生成会话密钥', () => sdk('crypto.device.use', 'self', 'crypto_hpke_key_generate'));
+        const responseKey = await atStage('生成会话密钥', () => sdk('crypto.device.use', 'self', 'crypto_hpke_key_generate', {lifetimeMs: 150000}));
         const requestId = base64Url(randomBytes(16));
         const issuedAt = Math.floor(Date.now() / 1000);
         const bodyRaw = JSON.stringify(body);
@@ -505,8 +520,14 @@
           encapsulation: base64Url(fromStandardBase64(sealed.encapsulationBase64)),
           ciphertext: base64Url(fromStandardBase64(sealed.ciphertextBase64)),
         };
+        return {operation, keyId, requestId, senderKey:capabilities.provider_key_statement.hpke_public_key, handle: responseKey.privateKeyHandle, expires: issuedAt + 120, body: JSON.stringify(envelope)};
+      }
+
+      async function sendExchange({operation, keyId, requestId, handle, body, senderKey}) {
+        const capabilities = providerCapabilities;
+        const envelope = JSON.parse(body);
         const responseEnvelope = await configuredRequest(capabilities.exchange_path, {
-          method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(envelope),
+          method: 'POST', headers: {'content-type': 'application/json'}, body,
         });
         if (responseEnvelope.protocol_version !== 1 || responseEnvelope.suite !== envelope.suite ||
             responseEnvelope.key_id !== keyId || responseEnvelope.request_id !== requestId) {
@@ -515,8 +536,9 @@
         const responseInfo = textEncoder.encode(`zerodenet-connect/v1/response/${keyId}`);
         const responseAad = textEncoder.encode(`zerodenet-connect/v1/response\0${keyId}\0${requestId}`);
         const opened = await atStage('解密服务响应', () => sdk('crypto.device.use', 'self', 'crypto_hpke_open', {
-          privateKeyHandle: responseKey.privateKeyHandle,
-          senderPublicKeyBase64: standardBase64(fromBase64Url(capabilities.provider_key_statement.hpke_public_key)),
+          privateKeyHandle: handle,
+          releaseOnSuccess: !operation.startsWith('authorization.'),
+          senderPublicKeyBase64: standardBase64(fromBase64Url(senderKey || capabilities.provider_key_statement.hpke_public_key)),
           infoBase64: standardBase64(responseInfo), aadBase64: standardBase64(responseAad),
           encapsulationBase64: standardBase64(fromBase64Url(responseEnvelope.encapsulation)),
           ciphertextBase64: standardBase64(fromBase64Url(responseEnvelope.ciphertext)),
@@ -532,65 +554,111 @@
         if (response.status === 'error') {
           const error = new Error(`Connect 请求失败：${response.error?.code || 'unknown'}`);
           error.connectCode = response.error?.code;
+          error.authenticated = true;
           throw error;
         }
         if (response.status !== 'ok' || response.body == null) throw new Error('服务响应消息缺少结果。');
         return response.body;
       }
 
-      async function saveSession(result) {
-        if (!result?.access_credential || !result?.renewal_credential ||
-            !Number.isFinite(result.access_expires_at) || !Number.isFinite(result.renewal_expires_at)) {
-          throw new Error('服务返回的设备会话不完整。');
-        }
-        try {
-          await secretPut(sourceSecretKey('session/access'), result.access_credential);
-          await secretPut(sourceSecretKey('session/renewal'), result.renewal_credential);
-          await sourceStatePut('session/metadata', {
-            user_id: result.user_id, device_id: result.device_id,
-            access_expires_at: result.access_expires_at, renewal_expires_at: result.renewal_expires_at,
-          });
-        } catch (error) {
-          const rollbackFailures = await settleHostOperations([
-            () => secretDelete(sourceSecretKey('session/access')),
-            () => secretDelete(sourceSecretKey('session/renewal')),
-            () => znetPlugin.storage.delete(component, 'state', sourceKey('session/metadata')),
-          ]);
-          const failure = new Error(rollbackFailures.length
-            ? '客户端写入会话状态失败，清理结果也未能确认。请不要继续关联订阅。'
-            : `客户端写入会话状态失败，已清除本次凭据；可以重试授权。${error?.message || ''}`);
-          failure.connectStage = '保存设备会话';
-          throw failure;
-        }
-        try { await ensureScheduledSync(); return null; }
-        catch (error) { return `后台同步尚未启用：${connectFailure(error)}`; }
+      function sessionIO(source, identity, metadata) {
+        const key = suffix => `source/${source.id}/${suffix}`;
+        const check = () => { if (source !== activeSource) throw sessionConflict(); };
+        const operations = providerCapabilities.operations;
+        const recoverable = operations.includes('authorization.resume');
+        const prepareRecovery = async (operation,kind,credential,candidate) => {
+          check();
+          const token = candidate?.token || base64Url(randomBytes(32));
+          const wire = await prepareExchange(operation,{kind,credential},{recovery_token:token});
+          return {...wire,ticket:candidate || recoveryTicket(token, Math.floor(Date.now()/1000))};
+        };
+        return {
+          identity, metadata, now: Math.floor(Date.now() / 1000),
+          keyId: providerCapabilities.provider_key_statement.key_id,
+          read: suffix => secretGet(key(suffix)),
+          remove: suffix => secretDelete(key(suffix)),
+          replace: (expected, value) => {
+            check();
+            return sdk('secrets.persistent.write', 'self', 'persistent_secret_compare_exchange', {
+              key:key('session/current'), expectedBase64:utf8Base64(expected || ''), valueBase64:utf8Base64(value),
+            });
+          },
+          publish: value => { check(); return statePut(key('session/metadata'), value); },
+          recover: recoverable ? (credential,candidate) => prepareRecovery('authorization.resume','recovery',credential,candidate) : null,
+          prepare: credential => {
+            if (recoverable && operations.includes('authorization.renew-resumable')) {
+              return prepareRecovery('authorization.renew-resumable','renewal',credential);
+            }
+            check();
+            return prepareExchange('authorization.renew', {kind:'renewal', credential}, {});
+          },
+          send: pending => { check(); return sendExchange(pending); },
+        };
       }
 
-      async function accessAuthorization() {
-        const metadata = await sourceStateGet('session/metadata');
-        if (!metadata) throw new Error('请先授权当前设备。');
-        const now = Math.floor(Date.now() / 1000);
-        let access = await secretGet(sourceSecretKey('session/access'));
-        if (access && metadata.access_expires_at > now + 30) return {kind: 'access', credential: access};
-        const renewal = await secretGet(sourceSecretKey('session/renewal'));
-        if (!renewal || metadata.renewal_expires_at <= now + 30) throw new Error('设备授权已过期，请重新登录。');
-        let renewed;
+      const sessionOwners = new WeakMap();
+      async function requireLogin(io, error) {
+        if (io?.snapshot !== undefined) {
+          const invalid = JSON.stringify({invalid:true,device_id:io.identity.device_id,user_id:JSON.parse(io.snapshot || "null")?.user_id || io.metadata?.user_id});
+          if (!await io.replace(io.snapshot, invalid)) throw sessionConflict();
+          await znetPlugin.storage.delete(component, 'state', sourceKey('session/metadata'));
+        }
+        showView('account');
+        notice(connectFailure(error), 'warning');
+        throw error;
+      }
+
+      async function accessAuthorization(force = false) {
+        const source = activeSource;
+        const identity = await sourceStateGet('device/identity');
+        if (!providerCapabilities) await loadCapabilities();
+        if (!identity) return requireLogin(null, sessionError('reauthorization_required', '请先授权当前设备。'));
+        const io = sessionIO(source, identity, await sourceStateGet('session/metadata'));
         try {
-          renewed = await exchange('authorization.renew', {kind: 'renewal', credential: renewal}, {});
+          const auth = await runSessionAsync(acquireSession(io, force));
+          sessionOwners.set(auth, io);
+          return auth;
         } catch (error) {
-          if (['communication_disabled', 'reauthorization_required', 'authorization_revoked', 'replay_rejected', 'unauthorized'].includes(error.connectCode)) {
-            const cleanupFailures = await settleHostOperations([
-              () => secretDelete(sourceSecretKey('session/access')),
-              () => secretDelete(sourceSecretKey('session/renewal')),
-              () => znetPlugin.storage.delete(component, 'state', sourceKey('session/metadata')),
-            ]);
-            if (cleanupFailures.length) throw cleanupFailures[0];
-          }
+          if (needsLogin(error)) return requireLogin(io, error);
           throw error;
         }
-        await saveSession(renewed);
-        access = renewed.access_credential;
-        return {kind: 'access', credential: access};
+      }
+
+      async function exchange(operation, authorization, body) {
+        const io = sessionOwners.get(authorization);
+        const execute = async auth => {
+          const request = await prepareExchange(operation, auth, body);
+          const result = await sendExchange(request);
+          const owner = sessionOwners.get(auth);
+          if (owner && await owner.read('session/current') !== owner.snapshot) throw sessionConflict();
+          return result;
+        };
+        try { return await execute(authorization); }
+        catch (error) {
+          if (!io) throw error;
+          if (needsLogin(error)) return requireLogin(io, error);
+          if (error.connectCode !== 'unauthorized' || operation === 'messages.mark-read') throw error;
+          const same = await io.read('session/current') === io.snapshot;
+          const refreshed = await accessAuthorization(same);
+          try {
+            const result = await execute(refreshed);
+            Object.assign(authorization, refreshed);
+            sessionOwners.set(authorization, sessionOwners.get(refreshed));
+            return result;
+          } catch (next) {
+            if (needsLogin(next)) return requireLogin(sessionOwners.get(refreshed), next);
+            throw next;
+          }
+        }
+      }
+
+      async function saveSession(result, io, expected) {
+        const value = checkedSession(result, io.identity, Math.floor(Date.now()/1000), io.metadata?.user_id);
+        if (!await io.replace(expected, JSON.stringify(value))) throw sessionConflict();
+        await io.publish(sessionSummary(value)).catch(() => {}); // Repaired on the next access.
+        await settleHostOperations(['session/access','session/renewal'].map(key => () => io.remove(key)));
+        try { await ensureScheduledSync(); return null; }
+        catch (error) { return `后台同步尚未启用：${connectFailure(error)}`; }
       }
 
       function renderSubscriptions(items, currentId = null) {
@@ -660,9 +728,17 @@
         return projected.content;
       }
 
-      async function refreshSubscriptionUsage(subscriptionId, authorization) {
+      async function refreshSubscriptionUsage(subscriptionId, authorization, expected) {
+        const key = sourceKey('subscription/binding');
+        const publish = async values => {
+          const updates = Object.fromEntries(Object.entries(values).map(([suffix,value]) =>
+            [sourceKey('subscription/'+suffix),utf8Base64(JSON.stringify(value))]));
+          if (!await sdk('plugin.storage.write','self','storage_compare_exchange',{key,expected,updates})) {
+            throw sessionConflict();
+          }
+        };
         if (!providerCapabilities?.operations?.includes('subscriptions.usage')) {
-          await sourceStatePut('subscription/usage_error', {message: usageUnavailableMessage, checked_at: Date.now()}).catch(() => {});
+          await publish({usage_error:{message: usageUnavailableMessage, checked_at: Date.now()}}).catch(() => {});
           return usageUnavailableMessage;
         }
         try {
@@ -677,27 +753,28 @@
             usage: {usedBytes: usage.used_bytes, totalBytes: usage.total_bytes, expireAtUnixMs: usage.expire_at_unix_ms},
           });
           const checkedAt = Date.now();
-          await sourceStatePut('subscription/usage', {
+          await publish({usage:{
             used_bytes: usage.used_bytes,
             total_bytes: usage.total_bytes,
             expire_at_unix_ms: usage.expire_at_unix_ms,
             checked_at: checkedAt,
-          }).catch(() => {});
-          await sourceStatePut('subscription/usage_checked_at', checkedAt).catch(() => {});
-          await sourceStatePut('subscription/usage_error', null).catch(() => {});
+          }, usage_checked_at:checkedAt, usage_error:null});
           return null;
         } catch (error) {
+          if (needsLogin(error) || error.connectCode === 'session_changed') throw error;
           const message = error?.message === '插件宿主操作失败'
             ? '订阅配置已同步，但当前客户端未提供托管订阅用量写入能力。请升级到包含 subscription_metadata_update 的客户端版本后重试。'
             : connectFailure(error);
-          await sourceStatePut('subscription/usage_error', {message, checked_at: Date.now()}).catch(() => {});
+          await publish({usage_error:{message, checked_at: Date.now()}}).catch(() => {});
           return message;
         }
       }
 
       async function pullSubscription(subscriptionId, subscriptionName, {force = false} = {}) {
         const authorization = await accessAuthorization();
-        const existingBinding = await sourceStateGet('subscription/binding');
+        const expected = await sdk('plugin.storage.read','self','storage_get',{area:'state',key:sourceKey('subscription/binding')});
+        const raw = expected ? JSON.parse(textDecoder.decode(fromStandardBase64(expected))) : null;
+        const existingBinding = typeof raw === 'string' ? JSON.parse(raw) : raw;
         const appliedRevision = await sourceStateGet('subscription/applied_revision');
         const alreadyManaged = existingBinding?.remote_subscription_id === subscriptionId;
         const knownRevision = !force && alreadyManaged &&
@@ -707,53 +784,48 @@
         // Existing plans may stop projecting configuration when expired or exhausted.
         // Refresh quota before that request so their final usage remains visible.
         const previousUsageError = alreadyManaged
-          ? await refreshSubscriptionUsage(subscriptionId, authorization) : null;
+          ? await refreshSubscriptionUsage(subscriptionId, authorization, expected) : null;
         const projected = await exchange('subscriptions.get-content', authorization, {
           subscription_id: subscriptionId,
           known_revision: knownRevision,
         });
-        if (projected.not_modified === true) {
-          if (!knownRevision || projected.revision !== knownRevision) {
-            throw new Error('Connect 服务返回的未变化版本与已应用订阅不一致。');
-          }
-          await sdk('subscriptions.manage', 'self', 'subscription_sync_complete', {
-            providerId: providerCapabilities.provider_id,
-            remoteSubscriptionId: subscriptionId,
-            revision: knownRevision,
-          });
-          return {notModified: true, usageError: previousUsageError};
+        const owner = sessionOwners.get(authorization);
+        const account = JSON.parse(owner.snapshot).user_id;
+        if (existingBinding?.user_id && existingBinding.user_id !== account) throw sessionConflict();
+        const encode = value => utf8Base64(JSON.stringify(value));
+        const now = Date.now();
+        const source = activeSource;
+        const target = {providerId:providerCapabilities.provider_id,remoteSubscriptionId:subscriptionId,revision:projected.revision};
+        let completed;
+        try {
+          completed = await runSessionAsync(commitProjection({
+            now, expected, encode, id:base64Url(randomBytes(16)),userId:account,
+            cas: (old,batch) => {
+              if (activeSource !== source) throw sessionConflict();
+              return sdk('plugin.storage.write','self','storage_compare_exchange',{
+                key:sourceKey('subscription/binding'),expected:old,
+                updates:Object.fromEntries(Object.entries(batch).map(([k,v])=>[sourceKey(k),v])),
+              });
+            },
+            apply: async unchanged => {
+              if (await owner.read('session/current') !== owner.snapshot) throw sessionConflict();
+              if (unchanged) return sdk('subscriptions.manage','self','subscription_sync_complete',target);
+              if (projected.subscription_id !== subscriptionId) throw sessionConflict();
+              return sdk('subscriptions.manage','self','subscription_apply',{
+                ...target,sourceName:source.name,subscriptionName:projected.display_name || subscriptionName,
+                content:subscriptionContentForHost(projected),format:projected.format,
+              });
+            },
+          },existingBinding,projected,subscriptionId,knownRevision));
+        } catch (error) {
+          if (error.fullPull && !force) return pullSubscription(subscriptionId,subscriptionName,{force:true});
+          throw error;
         }
-        const content = subscriptionContentForHost(projected);
-        const profile = await sdk('subscriptions.manage', 'self', 'subscription_apply', {
-          providerId: providerCapabilities.provider_id,
-          remoteSubscriptionId: subscriptionId,
-          sourceName: activeSource.name,
-          subscriptionName: projected.display_name || subscriptionName,
-          content,
-          format: projected.format,
-          revision: projected.revision,
-        });
-        const binding = {
-          id: profile.id,
-          name: profile.name,
-          remote_subscription_id: subscriptionId,
-          revision: projected.revision,
-        };
-        await sourceStatePut('subscription/binding', binding);
-        // This marker is deliberately separate from the protocol binding. Older
-        // plugin/client combinations could advance the binding revision without
-        // durably replacing the managed profile. Absence or disagreement forces
-        // one full projection + apply, which repairs that historical split-brain.
-        await sourceStatePut('subscription/applied_revision', {
-          remote_subscription_id: subscriptionId,
-          revision: projected.revision,
-        });
-        // The host's subscription_apply replaces quota metadata. Restore the
-        // provider's latest usage after every content apply, including updates.
-        const usageError = await refreshSubscriptionUsage(subscriptionId, authorization);
-        byId('completeName').textContent = profile.name;
-        byId('completeOrigin').textContent = providerCapabilities.provider_id;
-        return {notModified: false, profile, binding, usageError};
+        byId('lastSync').textContent = new Date(now).toLocaleString();
+        byId('completeName').textContent = completed.binding.name;
+        byId('completeOrigin').textContent = target.providerId;
+        const usageError = alreadyManaged ? previousUsageError : await refreshSubscriptionUsage(subscriptionId,authorization,encode(completed.binding));
+        return {...completed,usageError};
       }
 
       async function removePendingSubscription() {
@@ -866,7 +938,7 @@
       async function synchronizeMessages(notify = true) {
         const authorization = await accessAuthorization();
         const page = await exchange('messages.list', authorization, {cursor: null, limit: 20});
-        const items = page.messages || [];
+        const items = (page.messages || []).slice(0,20);
         const unread = items.filter(message => message.read_at == null);
         const previous = await sourceStateGet('messages/summary');
         const previousUnread = new Set((previous?.items || []).filter(message => message.read_at == null).map(message => message.message_id));
@@ -882,7 +954,9 @@
             notificationFailed = true;
           }
         }
-        await sourceStatePut('messages/summary', {checked_at: Date.now(), unread: unread.length, items});
+        const at = Date.now();
+        await znetPlugin.storage.putJson(component,'cache',sourceKey('messages/page'),{checked_at:at,items});
+        await sourceStatePut('messages/summary',messageIndex(items,at));
         renderMessages(items);
         if (notificationFailed) {
           try {
@@ -905,8 +979,15 @@
             providerErrorCode = error?.connectCode || error?.code || 'provider_unavailable';
           }
         }
-        const session = configured ? await sourceStateGet('session/metadata') : null;
-        const binding = configured ? await sourceStateGet('subscription/binding') : null;
+        const metadata = configured ? await sourceStateGet('session/metadata') : null;
+        const stored = configured ? await secretGet(sourceSecretKey('session/current')) : null;
+        const record = stored ? JSON.parse(stored) : metadata;
+        const identity = configured ? await sourceStateGet('device/identity') : null;
+        const now = Math.floor(Date.now()/1000);
+        const session = record?.device_id === identity?.device_id && (canRecover(record,now) ||
+          (sessionUsable(record, now) && (stored ? record.renewal_credential : await secretGet(sourceSecretKey('session/renewal')))));
+        const candidate = configured ? await sourceStateGet('subscription/binding') : null;
+        const binding = candidate?.remote_subscription_id ? candidate : null;
         const storedUsageError = configured && binding ? await sourceStateGet('subscription/usage_error') : null;
         const usageCapabilityRecovered = providerReady && binding &&
           providerCapabilities?.operations?.includes('subscriptions.usage') &&
@@ -916,11 +997,13 @@
             ? {message: usageUnavailableMessage}
             : usageCapabilityRecovered ? null : storedUsageError
           : null;
+        const lastSync = configured && binding ? await sourceStateGet('subscription/last_sync') : null;
         const usageCheckedAt = configured && binding ? await sourceStateGet('subscription/usage_checked_at') : null;
         return {
           schema_version: 1, product_id: 'org.zerodenet.connect', adapter: 'znet-sink',
-          phase: !configured ? 'needs-configuration' : !providerReady ? 'blocked' : binding ? 'ready' : session ? 'needs-subscription' : 'needs-authorization',
+          phase: !configured ? 'needs-configuration' : !providerReady ? 'blocked' : !session ? 'needs-authorization' : binding ? 'ready' : 'needs-subscription',
           source: configured ? {name: activeSource.name, origin: activeSource.origin, network_path: activeSource.network_path} : null,
+          last_sync: Number.isSafeInteger(lastSync) ? lastSync : null,
           checks: [
             {id:'source-configuration', label:'来源配置', state:configured?'ready':'action_required', detail:configured?`${activeSource.name} · ${activeSource.origin}`:'请先完成来源配置。'},
             {id:'provider-capability', label:'远端 Connect 服务', state:providerReady?'ready':configured?'blocked':'waiting', detail:providerReady?'服务身份和通信密钥已验证。':providerError || '保存后检查。'},
@@ -940,17 +1023,74 @@
         };
       }
 
-      async function invoke(action, payload = null) {
+      async function invoke(action, payload = null, reRegistered = false) {
         if (action === 'status.get' || action === 'diagnostics.run') return currentStatus();
         if (action === 'authorization.password') {
           await loadCapabilities();
-          const result = await atStage('授权设备', () => exchange('authorization.password', {kind:'password', credential:payload.password}, {
-            account: payload.account, device_name: `ZNet Sink · ${navigator.platform || '本机'}`,
-          }));
-          const syncWarning = await saveSession(result);
+          const identity = await deviceIdentity(true);
+          const binding = await sourceStateGet('subscription/binding');
+          const io = sessionIO(activeSource, identity, await sourceStateGet('session/metadata'));
+          const expected = await io.read('session/current');
+          let previous = expected ? JSON.parse(expected) : null;
+          if (!previous && io.metadata && io.metadata.device_id === identity.device_id) {
+            previous = {...io.metadata,access_credential:await io.read('session/access'),renewal_credential:await io.read('session/renewal')};
+          }
+          if (previous?.loginUntil > io.now) throw sessionConflict();
+          const accountId = binding?.user_id || previous?.user_id || io.metadata?.user_id;
+          if (accountId) io.metadata = {...io.metadata,user_id:accountId};
+          const canResume = io.recover && providerCapabilities.operations.includes('authorization.password-resumable');
+          const token = canResume ? base64Url(randomBytes(32)) : null;
+          const pending = token ? {tickets:[recoveryTicket(token,io.now)]} : null;
+          const recovery = {...(previous?.device_id===identity.device_id ? previous : {}),
+            device_id:identity.device_id,user_id:accountId,pending};
+          const reservation = JSON.stringify({...recovery,loginUntil:io.now+120,loginId:base64Url(randomBytes(16))});
+          if (!await io.replace(expected, reservation)) throw sessionConflict();
+          let result;
+          let dispatched = false;
+          try {
+            const operation = token ? 'authorization.password-resumable' : 'authorization.password';
+            const sealed = await prepareExchange(operation,{kind:'password',credential:payload.password},{
+              account:payload.account,device_name:`ZNet Sink · ${navigator.platform || '本机'}`,
+              ...(token ? {recovery_token:token,expected_user_id:accountId || ''} : {}),
+            });
+            dispatched = true;
+            try { result = await atStage('授权设备', () => sendExchange(sealed)); }
+            catch (error) {
+              if (error.connectCode || error.code === 'permission_denied') throw error;
+              result = await sendExchange(sealed);
+            }
+          } catch (error) {
+            const definitive = !dispatched || error.authenticated;
+            const restore = definitive ? (expected || JSON.stringify(previous || {invalid:true}))
+              : JSON.stringify(token ? recovery : {invalid:true,device_id:identity.device_id});
+            if (!await io.replace(reservation,restore)) throw sessionConflict();
+            // Older hosts could generate a new key under an old device ID.
+            // Only the signed same-account password response permits a fresh ID.
+            if (!reRegistered && token && accountId && error.authenticated &&
+                error.connectCode === 'reauthorization_required' &&
+                confirm('服务端登记的设备密钥与本机不一致。是否以新设备重新登记并保留原订阅？')) {
+              const key = sourceKey('device/identity');
+              const encode = value => utf8Base64(JSON.stringify(value));
+              const fresh = {...identity,device_id:'device-'+bytesToHex(randomBytes(16))};
+              if (await io.read('session/current') !== restore ||
+                  !await sdk('plugin.storage.write','self','storage_compare_exchange',{
+                    key,expected:encode(identity),updates:{[key]:encode(fresh)},
+                  })) throw sessionConflict();
+              return invoke(action,payload,true);
+            }
+            if (definitive || !token) throw error;
+            // The password and its sealed request never leave this invocation.
+            await runSessionAsync(acquireSession(io));
+          }
+          let syncWarning = null;
+          if (result) syncWarning = await saveSession(result,io,reservation);
+          else await ensureScheduledSync();
           let subscriptionWarning = null;
           try { await atStage('读取订阅清单', listSubscriptions); }
-          catch (error) { subscriptionWarning = connectFailure(error); }
+          catch (error) {
+            if (needsLogin(error)) throw error;
+            subscriptionWarning = connectFailure(error);
+          }
           const warnings = [syncWarning, subscriptionWarning].filter(Boolean);
           return {
             ok:true,
@@ -964,8 +1104,9 @@
 
       async function clearActiveSourceRuntime(removeSubscription) {
         if (!activeSource) return;
-        if (removeSubscription) await removePendingSubscription();
         const binding = await sourceStateGet('subscription/binding');
+        if (binding?.writing?.until > Date.now()) throw sessionConflict();
+        if (removeSubscription) await removePendingSubscription();
         if (removeSubscription && binding?.id) {
           await sdk('subscriptions.manage', 'self', 'subscription_remove', {
             subscriptionId: binding.id,
@@ -974,18 +1115,23 @@
         }
         const cleanupFailures = await settleHostOperations([
           () => secretDelete(sourceSecretKey('trust/provider')),
+          () => secretDelete(sourceSecretKey('session/current')),
           () => secretDelete(sourceSecretKey('session/access')),
           () => secretDelete(sourceSecretKey('session/renewal')),
           () => secretDelete(`keys/${activeSource.device_key_name || `connect-device-${activeSource.id}`}`),
           ...sourceTasks(activeSource).map(({taskId}) => () => sdk('tasks.schedule', 'self', 'schedule_delete', {taskId}, 65536)),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('device/identity')),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('session/metadata')),
+          () => znetPlugin.storage.delete(component, 'state', sourceKey('session/legacy_clean')),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('subscription/binding')),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('subscription/applied_revision')),
+          () => znetPlugin.storage.delete(component, 'state', sourceKey('subscription/usage')),
+          () => znetPlugin.storage.delete(component, 'state', sourceKey('subscription/last_sync')),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('subscription/usage_error')),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('subscription/usage_checked_at')),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('subscription/pending_removal')),
           () => znetPlugin.storage.delete(component, 'state', sourceKey('messages/summary')),
+          () => znetPlugin.storage.delete(component, 'cache', sourceKey('messages/page')),
         ]);
         if (cleanupFailures.length) throw cleanupFailures[0];
       }
@@ -1019,17 +1165,25 @@
         const value = await refreshStatus();
         if (value?.phase === 'ready') {
           const binding = await sourceStateGet('subscription/binding');
-          const messageSummary = await sourceStateGet('messages/summary');
+          const messageSummary = await znetPlugin.storage.getJson(component,'cache',sourceKey('messages/page'));
           byId('completeName').textContent = binding?.name || activeSource.name;
           byId('completeOrigin').textContent = activeSource.origin;
           byId('completeSyncInterval').textContent = syncIntervalLabel(activeSource);
+          byId('lastSync').textContent = value.last_sync ? new Date(value.last_sync).toLocaleString() : '暂无记录';
           renderMessages(messageSummary?.items || []);
-          await ensureScheduledSync().catch(error => notice(error.message || '无法启用后台同步', 'error'));
+          const uncertain = await ensureScheduledSync().catch(error => notice(error.message || '无法启用后台同步', 'error'));
+          if (uncertain) notice('上次后台操作未确认，请点击“立即同步”核对订阅并恢复自动同步。', 'warning');
           showView('complete');
           await refreshAccountProfile();
+          if (currentView === 'account') return value;
           const usageCheck = value.checks.find(check => check.id === 'subscription-usage');
           if (usageCheck?.state === 'action_required') notice(usageCheck.detail, 'warning');
           await removePendingSubscription().catch(error => notice(`旧订阅移除失败：${connectFailure(error)}`, 'warning'));
+          return value;
+        }
+        if (value?.phase === 'needs-authorization' && await sourceStateGet('subscription/binding')) {
+          showView('account');
+          notice('设备授权已失效。重新授权后可继续使用原订阅。', 'warning');
           return value;
         }
         if (value?.phase === 'needs-subscription') {
@@ -1133,7 +1287,7 @@
       byId('backService').addEventListener('click', () => showView('service'));
       byId('backAccount').addEventListener('click', () => runRequest('backAccount', async () => {
         const binding = await sourceStateGet('subscription/binding');
-        showView(binding ? 'complete' : 'account');
+        showView(binding?.remote_subscription_id ? 'complete' : 'account');
       }));
       byId('changeSubscription').addEventListener('click', () => runRequest('changeSubscription', async () => {
         notice('');
@@ -1151,6 +1305,7 @@
       byId('backSources').addEventListener('click', () => { renderSourceList(); showView('sources'); });
       byId('backCompleteSources').addEventListener('click', () => { renderSourceList(); showView('sources'); });
       byId('addSource').addEventListener('click', () => {
+        if (requestInFlight) return;
         activeSource = null;
         providerCapabilities = null;
         byId('sourceName').value = '我的 ZBoard';
@@ -1160,6 +1315,9 @@
         notice('');
         showView('source');
       });
+      byId('reauthorize').addEventListener('click', () => {
+        if (!requestInFlight) { notice('重新授权后请确认订阅。现有配置会保留。'); showView('account'); }
+      });
       byId('syncNow').addEventListener('click', () => runRequest('syncNow', async () => {
         notice('');
         try {
@@ -1167,14 +1325,23 @@
           if (!binding?.remote_subscription_id) throw new Error('当前没有已关联的订阅。');
           await loadCapabilities();
           const result = await pullSubscription(binding.remote_subscription_id, binding.name, {force: true});
-          const messageResult = await synchronizeMessages();
-          const syncMessage = result.usageError
-            ? `订阅配置已同步，但流量信息更新失败：${result.usageError}`
-            : result.notModified ? '订阅已经是最新版本。' : '订阅和消息已同步。';
-          notice(messageResult.notificationFailed
-            ? `${syncMessage.replace(/。$/u, '')}；新消息已同步，但系统提醒未送达，请查看客户端日志或系统通知设置。`
-            : syncMessage,
-          result.usageError || messageResult.notificationFailed ? 'warning' : 'success');
+          const warnings = [];
+          const confirmTasks = async tasks => {
+            try { await ensureScheduledSync(tasks); }
+            catch (error) { warnings.push('自动同步恢复失败：'+connectFailure(error)); }
+          };
+          await confirmTasks(result.usageError ? ['sync'] : ['sync','usage']);
+          if (result.usageError) warnings.push('流量信息更新失败：'+result.usageError);
+          try {
+            const messageResult = await synchronizeMessages();
+            await confirmTasks(['messages']);
+            if (messageResult.notificationFailed) warnings.push('新消息已同步，但系统提醒未送达，请查看客户端日志或系统通知设置。');
+          } catch (error) {
+            if (needsLogin(error)) throw error;
+            warnings.push('消息同步失败：'+connectFailure(error));
+          }
+          notice(warnings.length ? '订阅配置已同步。'+warnings.join('；') : '订阅和消息已同步。',
+            warnings.length ? 'warning' : 'success');
         } catch (error) {
           notice(connectFailure(error), 'error');
         }
@@ -1259,12 +1426,21 @@
           const selected = availableSubscriptions.find(item => item.subscription_id === selectedSubscriptionId);
           if (!selected) throw new Error('请选择一个订阅。');
           const result = await selectSubscription(selected);
-          await synchronizeMessages().catch(() => {});
+          let syncWarning;
+          try {
+            await ensureScheduledSync(result.usageError ? ['sync'] : ['sync','usage']);
+            await synchronizeMessages();
+            await ensureScheduledSync(['messages']);
+          } catch (error) {
+            if (needsLogin(error)) throw error;
+            syncWarning = connectFailure(error);
+          }
           notice(result.removalError
             ? `新订阅已关联，但旧订阅移除失败：${result.removalError}；下次打开连接时会重试。`
             : result.usageError
             ? `订阅已关联，但流量信息暂未更新：${result.usageError}`
-            : '订阅已交给客户端托管。', result.usageError || result.removalError ? 'warning' : 'success');
+            : syncWarning ? `订阅已关联，但后台同步仍需确认：${syncWarning}`
+            : '订阅已交给客户端托管。', syncWarning || result.usageError || result.removalError ? 'warning' : 'success');
           showView('complete');
           await refreshAccountProfile();
         } catch (error) {
@@ -1330,6 +1506,19 @@
             ? `读取来源配置时出错：${error.message || '无法读取已有设置'}。已保留本机来源，可重试或继续管理。`
             : `${error.message || '无法读取已有设置'}；可以直接重新填写并保存。`, 'error');
         }
+        for (const source of sources) {
+          const root = `source/${source.id}/messages/`;
+          try {
+            const old = await stateGet(root+'summary');
+            if (old?.items?.some(item => 'title' in item)) {
+              await znetPlugin.storage.putJson(component,'cache',root+'page',old);
+              await sdk('plugin.storage.write','self','storage_compare_exchange',{
+                key:root+'summary', expected:utf8Base64(JSON.stringify(old)),
+                updates:{[root+'summary']:utf8Base64(JSON.stringify(messageIndex(old.items,old.checked_at)))},
+              });
+            }
+          } catch { notice('部分旧消息暂未迁移，可在下次同步时刷新。','warning'); }
+        }
         renderSourceList();
         showView('sources');
         if (initialNavigation?.route?.startsWith('messages.') && initialNavigation.reference) {
@@ -1338,8 +1527,9 @@
           if (source) {
             await selectSource(source);
             await openActiveSource();
+            if (currentView !== 'complete') return;
             await synchronizeMessages(false).catch(error => notice(error.message || '无法刷新消息', 'error'));
-            await openMessage(initialNavigation.reference);
+            if (currentView === 'complete') await openMessage(initialNavigation.reference);
           }
         } else if (initialNavigation?.route?.startsWith('authorization.')) {
           const source = sources.find(item => item.id === initialNavigation.route.slice('authorization.'.length));

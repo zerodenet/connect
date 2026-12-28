@@ -23,8 +23,8 @@ rather than Connect operations, and managed subscription identity is `(plugin, p
 That identity produces a stable `managed-*` subscription and `managed-config-*` configuration, so
 it cannot collide with a manually-created URL subscription or imported configuration.
 
-After device authorization the page registers a host-owned task at the source's selected interval
-(15 minutes by default, or manual mode with no task). Reopening the page does not reset an unchanged
+After device authorization the page registers separate host tasks for content, usage and messages
+at the source's selected interval (15 minutes by default, or manual mode with no tasks). Reopening the page does not reset an unchanged
 task's next run. The signed component's
 scheduled action uses the same governed network, vault, crypto, subscription and notification SDK
 surface to renew, request content with the saved revision, update only the stable managed binding,
@@ -52,11 +52,34 @@ also provides explicit revision-aware subscription/message synchronization. It a
 shows the authenticated account email through the optional `account.me` read capability.
 An authorized source can reopen the subscription list and switch its managed subscription;
 the previous subscription is removed after the new binding is saved, with retry on a failed removal.
-The equivalent
-page-independent scheduled path has local adapter/host tests and installed-host cross-product
-acceptance on ZNet Sink commit `8e1972cbfe15579dee631caa607f0a2c4d1fff25`. The host supplies
-configured-origin networking, persistent secrets, device crypto, managed subscriptions,
-notifications and scheduled actions through provider-neutral capabilities.
+
+## Session recovery
+
+Update the ZBoard Connect adapter and ZNet Sink before installing this client. The host must
+provide `persistent_secret_compare_exchange` and `storage_compare_exchange` with both read and
+write grants for the respective stores, `crypto_random` and `crypto_key_generate` with
+`existingOnly`. Missing keys require explicit confirmation to register a new device.
+
+The signed page and scheduled component both use `src/session.mjs`. On first use they migrate
+the source's old access and renewal secrets to a single encrypted record. Only a writer that
+still owns the observed record can replace or invalidate it. The display cache contains no
+credentials. Use the staged page for tests because staging embeds the shared module.
+
+Before sending a renewal the client records the sealed request and temporary response-key handle
+in the vault. A lost reply can be retried with the exact request within its 120-second lifetime.
+With [resumable authorization](../protocol/v1/PROTOCOL.md#optional-device-bound-recovery),
+the client can recover a committed login or renewal after restart using a single-use device-bound
+ticket for up to 24 hours. The password is never saved. If an older provider cannot recover the
+response, or if authorization has expired or been revoked, sign in again on the same source.
+The subscription binding is retained.
+
+The client requests 150-second temporary response keys and releases read handles on successful
+decryption. The signed VM uses native Base64 conversions within its two-second execution budget. Each source
+stores at most 20 unread identifiers in state. Message titles live in cache. Opening the management
+page migrates older summaries. The host caps serialized runtime state at 192 KiB.
+A conditional binding reservation expires after three minutes. A missing or conflicting managed
+revision clears the applied marker so the next pull retrieves content. Manual sync confirms
+content, usage and messages independently before resuming each unconfirmed task.
 
 `scripts/prepare_znet_app.py` stages the source tree and fills the component version and entry
 digest; the client's `znet-plugin pack` signs it with the local publisher seed. The same staged

@@ -1,3 +1,4 @@
+import {sessionUsable} from './session.mjs';
 /**
  * Pure, host-rendered declarative overview widget builder for Connect.
  *
@@ -84,9 +85,10 @@ export function buildOverviewWidget({sources, parseStored, sourceStateKey, nowUn
     };
   });
 
+  const active = enriched.filter(item => sessionUsable(item.session, Math.floor(now / 1000)));
   let totalUnread = 0;
   let latestUnread = null;
-  for (const item of enriched) {
+  for (const item of active) {
     const unread = Number.isSafeInteger(item.messages?.unread) ? item.messages.unread : 0;
     totalUnread += unread;
     if (!latestUnread && unread > 0 && Array.isArray(item.messages?.items)) {
@@ -98,13 +100,13 @@ export function buildOverviewWidget({sources, parseStored, sourceStateKey, nowUn
   }
 
   const primary =
-    enriched.find((item) => item.binding?.remote_subscription_id && validUsage(item.usage)) ??
-    enriched.find((item) => item.binding?.remote_subscription_id) ??
-    enriched.find((item) => item.session) ??
+    active.find((item) => item.binding?.remote_subscription_id && validUsage(item.usage)) ??
+    active.find((item) => item.binding?.remote_subscription_id) ??
+    active[0] ??
     enriched[0];
 
-  if (!primary.binding?.remote_subscription_id) {
-    const hasSession = Boolean(primary.session);
+  const hasSession = active.includes(primary);
+  if (!hasSession || !primary.binding?.remote_subscription_id) {
     return {
       title: 'Connect 订阅',
       subtitle: primary.source.name || primary.source.origin,

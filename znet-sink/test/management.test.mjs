@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {sessionUsable,canRecover,commitProjection,runSessionAsync} from '../src/session.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
@@ -13,13 +14,15 @@ const statusFunction = script.slice(script.indexOf('      async function current
 
 async function diagnoseUsage({operations, error = null, checkedAt = null}) {
   const stored = {
-    'session/metadata': {user_id:'user-1'},
+    'session/metadata': {user_id:'user-1',device_id:'d',renewal_expires_at:4000000000},
+    'device/identity': {device_id:'d'},
     'subscription/binding': {remote_subscription_id:'1', name:'Example plan'},
     'subscription/usage_error': error,
     'subscription/usage_checked_at': checkedAt,
   };
   const before = structuredClone(stored);
   const context = {
+    sessionUsable, canRecover, sourceSecretKey: key => key, secretGet: async key => key.endsWith('/renewal') ? 'legacy' : null,
     activeSource: {name:'Example', origin:'https://panel.example.com', network_path:'core'},
     providerCapabilities: {operations:[]},
     sourceStateGet: async key => stored[key],
@@ -126,14 +129,28 @@ test('unchanged manual content check records sync success only for the applied r
   for (const returnedRevision of ['rev-2', 'wrong-revision']) {
     const calls = [];
     const context = {
+      textDecoder:new TextDecoder(),fromStandardBase64:x=>Buffer.from(x,'base64'),
+      activeSource:{id:'s'},sessionOwners:{get:()=>({snapshot:'{"user_id":"u"}',read:async()=>'{"user_id":"u"}'})},
+      commitProjection,runSessionAsync,sourceKey:x=>x,utf8Base64:x=>Buffer.from(x).toString('base64'),
+      base64Url:()=> 'owner',randomBytes:()=>null,
       accessAuthorization: async () => ({type:'device'}),
+      sourceStatePut: async (key, value) => {assert.equal(key, 'subscription/last_sync');assert.ok(value > 0);},
+      byId: () => ({}),
       sourceStateGet: async key => key.endsWith('binding')
         ? {remote_subscription_id:'1', revision:'rev-2'}
         : {remote_subscription_id:'1', revision:'rev-2'},
       refreshSubscriptionUsage: async () => 'quota refresh failed',
       exchange: async () => ({not_modified:true, revision:returnedRevision}),
       providerCapabilities: {provider_id:'https://panel.example.com'},
-      sdk: async (...args) => calls.push(args),
+      sdk: async (...args) => {
+        if(args[2]==='storage_get') return Buffer.from('{ "revision": "rev-2", "remote_subscription_id":"1" }').toString('base64');
+        if(args[2]==='storage_compare_exchange') {
+          if (args[3].updates['subscription/last_sync']) assert.ok(args[3].updates['subscription/applied_revision']);
+          return true;
+        }
+        calls.push(args);
+        return {};
+      },
     };
     const result = runInNewContext(`${pullFunction}\npullSubscription('1', 'Plan')`, context);
     if (returnedRevision === 'rev-2') {
@@ -144,7 +161,7 @@ test('unchanged manual content check records sync success only for the applied r
       assert.equal(calls[0][2], 'subscription_sync_complete');
       assert.equal(calls[0][3].revision, 'rev-2');
     } else {
-      await assert.rejects(result, /未变化版本/);
+      await assert.rejects(result, /版本与已应用订阅不一致/);
       assert.equal(calls.length, 0);
     }
   }

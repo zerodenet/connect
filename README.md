@@ -35,9 +35,11 @@ This repository contains the P0 protocol and installable reference adapters for 
 Sink. The ZBoard adapter serves its manifest-declared public routes through the host's generic
 plugin route API; the client adapter performs provider verification, device authorization, managed
 subscription application/manual refresh, read-only messages, and the same renewal/subscription/
-message chain under a host-owned scheduled task. The same signed packages have passed installed-
-host and cross-product acceptance on committed, unmodified host baselines. The client package now
-uses the signed multi-file application format rather than the earlier Base64 JSON envelope.
+message chain under host-owned scheduled tasks. The current signed client package requires
+`persistent_secret_compare_exchange`, `storage_compare_exchange`, `crypto_random` and a
+non-creating device key lookup. Upgrade ZNet Sink before installing
+this package. Local cross-host tests use the updated SDK. The previous committed host evidence
+does not cover these capabilities. See [session recovery](znet-sink/README.md#session-recovery).
 
 See [the clean-host capability audit](docs/clean-host-capability-audit.md) for the host boundary and
 [the plugin capability status](docs/plugin-capability-status.md) for what Connect itself already

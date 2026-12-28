@@ -4,7 +4,7 @@ Connect is a plugin product. Its acceptance boundary is the public plugin API of
 changes made directly in ZNet Sink or ZBoard are not Connect deliverables and cannot be used as
 release evidence.
 
-The accepted baselines are committed host versions checked out without source modifications:
+The following historical host versions were tested before atomic credential replacement was required.
 
 | Host | Frozen commit | Published identity |
 | --- | --- | --- |
@@ -17,6 +17,11 @@ The accepted baselines are committed host versions checked out without source mo
 | --- | --- | --- |
 | Per-source requests to a configured provider | `network.configured.request` | passed |
 | Persistent credentials | `secrets.persistent.read` / `secrets.persistent.write` | passed |
+| Atomic credential replacement | `persistent_secret_compare_exchange` with both vault grants | pending clean-host acceptance |
+| Conditional binding and sync state | `storage_compare_exchange` with both storage grants | pending clean-host acceptance |
+| Recovery and identity lookup | `crypto_random`, `crypto_key_generate(existingOnly)` | pending clean-host acceptance |
+| Response key lifetime | `crypto_hpke_key_generate(lifetimeMs)`, `crypto_hpke_open(releaseOnSuccess)` | pending clean-host acceptance |
+| Large scheduled inputs | native `hostBase64`, updated runtime and vault limits | pending clean-host acceptance |
 | Non-exported device identity and protocol crypto | `crypto.device.use` | passed |
 | Stable plugin-owned subscription delivery | `subscriptions.manage` | passed |
 | Plugin state and notification | plugin storage and `notifications.post` | passed |
@@ -43,6 +48,6 @@ no database handle or private host endpoint.
 
 ## Release decision
 
-The same signed packages pass import, configuration, authorization, subscription, and message
-acceptance on both baselines, including the cross-host flow. Development packaging is therefore
-enabled. Stable or production readiness remains a separate release decision.
+The recorded baselines predate the current client method requirements. Rerun both clean-host
+probes and installed-package tests, including cross-host renewal recovery, before updating
+`zboard/release-readiness.json` with the new committed host revisions.

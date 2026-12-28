@@ -1,5 +1,5 @@
 {
-  "accepted": true,
+  "accepted": false,
   "checks": [
     "host_apis",
     "server_runtime",
@@ -8,7 +8,7 @@
     "message_synchronization",
     "client_e2e"
   ],
-  "blocked_reason": null,
+  "blocked_reason": "The recorded ZNet Sink baseline predates persistent_secret_compare_exchange, storage_compare_exchange, crypto_random, non-creating key lookup and the updated VM. Repeat package probes and installed-host acceptance on committed hosts supporting all required SDK methods.",
   "host_source_changes": false,
   "host_baselines": {
     "znet-sink": {

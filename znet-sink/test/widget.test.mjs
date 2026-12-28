@@ -40,7 +40,7 @@ test('widget.overview renders quota progress, expiry, and unread message deep-li
     configuration: {provider_origins: '["https://panel.example.com"]'},
     state: {
       'sources/index': encodeState([{id: 'src-1', name: '主力面板', origin: 'https://panel.example.com', network_path: 'direct'}]),
-      'source/src-1/session/metadata': encodeState({user_id: 'u1', device_id: 'd1'}),
+      'source/src-1/session/metadata': encodeState({user_id: 'u1', device_id: 'd1', renewal_expires_at: now/1000+60}),
       'source/src-1/subscription/binding': encodeState({id: 'managed-1', name: 'Pro 套餐', remote_subscription_id: 'sub-1', revision: 'rev-1'}),
       'source/src-1/subscription/usage': encodeState({
         used_bytes: 35 * gib,
@@ -88,6 +88,7 @@ test('widget.overview flags tight quota and expired subscriptions with appropria
     configuration: {},
     state: {
       'sources/index': encodeState([{id: 'src-1', name: 'Panel', origin: 'https://panel.example.com'}]),
+      'source/src-1/session/metadata': encodeState({user_id:'u',device_id:'d',renewal_expires_at:now/1000+60}),
       'source/src-1/subscription/binding': encodeState({id: 'm1', name: 'Sub', remote_subscription_id: 'sub-1'}),
       'source/src-1/subscription/usage': encodeState({
         used_bytes: 90 * gib,
@@ -101,4 +102,25 @@ test('widget.overview flags tight quota and expired subscriptions with appropria
   assert.equal(expired.value.statusLabel, '已到期');
   assert.equal(expired.value.statusTone, 'danger');
   assert.deepEqual(expired.value.action, {label: '管理', pageId: 'manage', route: 'overview.src-1'});
+});
+
+
+test('expired or missing session never exposes cached usage or messages as live', () => {
+  for (const metadata of [null, {user_id:'u',device_id:'d',renewal_expires_at:10}]) {
+    const state = {
+      'sources/index': encodeState([{id:'s',name:'Panel'}]),
+      'source/s/session/metadata': encodeState(metadata),
+      'source/s/subscription/binding': encodeState({remote_subscription_id:'id'}),
+      'source/s/subscription/usage': encodeState({used_bytes:1,total_bytes:10,expire_at_unix_ms:9999999}),
+      'source/s/messages/summary': encodeState({unread:3,items:[{message_id:'private'}]}),
+    };
+    const invoke = action => runComponent({state, invocation:{action,now_unix_ms:11000}}).value;
+    assert.equal(invoke('status.get').phase,'needs-authorization');
+    assert.equal(invoke('lifecycle.host_start').restored,false);
+    const widget = invoke('widget.overview');
+    assert.equal(widget.statusLabel,'待授权');
+    assert.equal(widget.action.route,'authorization.s');
+    assert.equal(widget.progress, undefined);
+    assert.doesNotMatch(JSON.stringify(widget), /private/);
+  }
 });

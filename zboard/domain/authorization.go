@@ -80,13 +80,17 @@ func (device DeviceRecord) Revoke(now time.Time) DeviceRecord {
 }
 
 func (device DeviceRecord) Accepts(session SessionBinding, current Epochs, now time.Time) bool {
+	return device.Authorizes(session, current) && now.Before(session.ExpiresAt)
+}
+
+// Authorizes checks the durable device binding independently of token expiry.
+func (device DeviceRecord) Authorizes(session SessionBinding, current Epochs) bool {
 	return device.RevokedAt == nil &&
 		device.ID == session.DeviceID &&
 		device.UserID == session.UserID &&
 		device.SourceID == session.SourceID &&
 		device.Epochs == session.Epochs &&
-		session.Epochs == current &&
-		now.Before(session.ExpiresAt)
+		session.Epochs == current
 }
 
 func IncrementEpoch(value uint64) (uint64, error) {

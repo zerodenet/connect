@@ -51,6 +51,7 @@ try {
   const context = await browser.newContext();
   await context.addInitScript(value => {
     const state = new Map();
+    const cache = new Map();
     const secrets = new Map();
     const tasks = new Map();
     const calls = [];
@@ -60,9 +61,15 @@ try {
     let failNextStateWrite = false;
     let failNextSessionStateWrite = false;
     let failNextSubscriptionList = false;
+    let failMessages = false;
+    let mismatchedKey = false;
     let failNextSubscriptionRemoval = false;
     let failNextNotification = false;
     let communicationEnabled = true;
+    let missingDeviceKey = false;
+    let dropLogin = 0;
+    let receipt = null;
+    let recoveredLogin = false;
     let configurationSaves = 0;
     let rejectConcurrentStateReads = false;
     let activeStateReads = 0;
@@ -76,7 +83,7 @@ try {
     const fromBase64 = input => Uint8Array.from(atob(input), char => char.charCodeAt(0));
     const base64Url = input => standardBase64(input).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '');
     const responseBody = operation => {
-      if (operation === 'authorization.password') {
+      if (operation === 'authorization.password' || operation === 'authorization.password-resumable') {
         if (lastRequest.authorization.credential !== 'correct horse' || lastRequest.body.account !== 'user@example.com') {
           throw new Error('management page sent unexpected credentials');
         }
@@ -85,6 +92,12 @@ try {
           access_credential: 'access-token', access_expires_at: value.now + 3600,
           renewal_credential: 'renewal-token', renewal_expires_at: value.now + 7200,
         };
+      }
+      if (operation === 'authorization.resume') {
+        if (!receipt || receipt !== lastRequest.authorization.credential) throw Error('incorrect recovery receipt');
+        recoveredLogin = true;
+        receipt = null;
+        return {user_id:'42',device_id:lastRequest.device_id,access_credential:'restored',renewal_credential:'next',access_expires_at:value.now+3600,renewal_expires_at:value.now+7200};
       }
       if (operation === 'authorization.renew') {
         return {
@@ -132,6 +145,16 @@ try {
           return {status: 200, headers: {'content-type': 'application/json'}, body: JSON.stringify(value.capabilities)};
         }
         if (args.url !== `${value.origin}/.well-known/zerodenet-connect/v1/exchange`) throw new Error(`unexpected URL ${args.url}`);
+        if (lastRequest?.operation === 'authorization.password-resumable' && dropLogin>0) {
+          if (!lastRequest.body.recovery_token || (receipt && receipt !== lastRequest.body.recovery_token)) throw Error('unstable login receipt');
+          receipt = lastRequest.body.recovery_token;
+          dropLogin--;
+          throw Error('login committed but response lost');
+        }
+        if (lastRequest?.operation === 'messages.list' && failMessages) {
+          failMessages = false;
+          throw new Error('fixture message network error');
+        }
         if (lastRequest?.operation === 'subscriptions.list' && failNextSubscriptionList) {
           failNextSubscriptionList = false;
           throw new Error('fixture network request failed');
@@ -148,6 +171,10 @@ try {
         return {digestBase64: standardBase64(new Uint8Array(digest))};
       }
       if (method === 'crypto_verify') return {valid: true};
+      if (method === 'crypto_key_generate' && missingDeviceKey) {
+        if (args.existingOnly) return null;
+        missingDeviceKey = false;
+      }
       if (method === 'crypto_key_generate') return {algorithm: 'ed25519', publicKeyBase64: standardBase64(bytes(32, 4))};
       if (method === 'crypto_hpke_key_generate') return {privateKeyHandle: 'response-key', publicKeyBase64: standardBase64(bytes(32, 5))};
       if (method === 'crypto_sign') return {signatureBase64: standardBase64(bytes(64, 6))};
@@ -156,6 +183,14 @@ try {
         return {encapsulationBase64: standardBase64(bytes(32, 7)), ciphertextBase64: standardBase64(bytes(48, 7))};
       }
       if (method === 'crypto_hpke_open') {
+        if (mismatchedKey && lastRequest.operation === 'authorization.password-resumable') {
+          mismatchedKey = false;
+          if (lastRequest.body.expected_user_id !== '42') throw Error('missing same-account check');
+          return {plaintextBase64:standardBase64(new TextEncoder().encode(JSON.stringify({
+            protocol_version:1,operation:lastRequest.operation,request_id:lastRequest.request_id,
+            issued_at:value.now,expires_at:value.now+60,status:'error',error:{code:'reauthorization_required'},
+          })))};
+        }
         const body = responseBody(lastRequest.operation);
         return {plaintextBase64: standardBase64(new TextEncoder().encode(JSON.stringify({
           protocol_version: 1, operation: lastRequest.operation, request_id: lastRequest.request_id,
@@ -166,13 +201,32 @@ try {
         const secret = secrets.get(args.key);
         return secret == null ? null : {valueBase64: standardBase64(new TextEncoder().encode(secret))};
       }
+      if (method === 'storage_get') {
+        return state.has(args.key) ? standardBase64(new TextEncoder().encode(JSON.stringify(state.get(args.key)))) : null;
+      }
+      if (method === 'storage_compare_exchange') {
+        const current = state.get(args.key);
+        const raw = current == null ? null : standardBase64(new TextEncoder().encode(JSON.stringify(current)));
+        if (args.expected !== raw) return false;
+        for (const [key,value] of Object.entries(args.updates)) {
+          if (value === null) state.delete(key);
+          else state.set(key, JSON.parse(new TextDecoder().decode(fromBase64(value))));
+        }
+        return true;
+      }
+      if (method === 'persistent_secret_compare_exchange') {
+        const current = standardBase64(new TextEncoder().encode(secrets.get(args.key) || ''));
+        if (current !== args.expectedBase64) return false;
+        secrets.set(args.key, new TextDecoder().decode(fromBase64(args.valueBase64)));
+        return true;
+      }
       if (method === 'persistent_secret_put') {
         secrets.set(args.key, new TextDecoder().decode(fromBase64(args.valueBase64)));
         return true;
       }
       if (method === 'persistent_secret_delete') return secrets.delete(args.key);
       if (method === 'subscription_apply') {
-        managedUsage.delete(args.remoteSubscriptionId);
+        // Updating an existing managed profile preserves its quota.
         return {id: `connect:panel-example:${args.remoteSubscriptionId}`, name: `${args.sourceName} / ${args.subscriptionName}`};
       }
       if (method === 'subscription_metadata_update') {
@@ -217,7 +271,7 @@ try {
               await Promise.resolve();
               if (activeStateReads > 1) throw new Error('concurrent host state reads are not supported by this fixture');
             }
-            return structuredClone(state.get(key) ?? null);
+            return structuredClone((_area==='cache'?cache:state).get(key) ?? null);
           } finally { activeStateReads--; }
         },
         putJson: async (_component, _area, key, next) => {
@@ -229,9 +283,9 @@ try {
             failNextSessionStateWrite = false;
             throw new Error('fixture session state write failed');
           }
-          state.set(key, structuredClone(next)); return true;
+          (_area==='cache'?cache:state).set(key, structuredClone(next)); return true;
         },
-        delete: async (_component, _area, key) => state.delete(key),
+        delete: async (_component, _area, key) => (_area==='cache'?cache:state).delete(key),
       },
       capabilities: {call: capabilityCall},
       logs: {write: (component, level, message, fields) =>
@@ -245,13 +299,34 @@ try {
       tasks: Object.fromEntries(tasks),
       calls: structuredClone(calls),
       managedUsage: Object.fromEntries(managedUsage),
-      messageRead,
+      messageRead, recoveredLogin,
     });
     globalThis.__connectAcceptanceFailNextStateWrite = () => { failNextStateWrite = true; };
     globalThis.__connectAcceptanceFailNextSessionStateWrite = () => { failNextSessionStateWrite = true; };
     globalThis.__connectAcceptanceFailNextSubscriptionList = () => { failNextSubscriptionList = true; };
     globalThis.__connectAcceptanceFailNextSubscriptionRemoval = () => { failNextSubscriptionRemoval = true; };
     globalThis.__connectAcceptanceFailNextNotification = () => { failNextNotification = true; };
+    globalThis.__lostDevice = () => {
+      missingDeviceKey = true;
+      dropLogin = 2;
+      value.capabilities.operations.push('authorization.password-resumable','authorization.resume');
+    };
+    globalThis.__regeneratedKey = () => { mismatchedKey = true; };
+    globalThis.__failMessages = () => {
+      failMessages = true;
+      for (const task of tasks.values()) task.lastAttempt = {state:'unconfirmed'};
+    };
+    globalThis.__disableUsage = () => {
+      value.capabilities.operations = value.capabilities.operations.filter(op => op !== 'subscriptions.usage');
+      for (const task of tasks.values()) task.lastAttempt={state:'unconfirmed'};
+    };
+    globalThis.__connectExpire = id => {
+      const key = `source/${id}/session/current`;
+      const stored = JSON.parse(secrets.get(key));
+      stored.renewal_expires_at = 1;
+      secrets.set(key, JSON.stringify(stored));
+      for (const task of tasks.values()) task.lastAttempt = {state:'unconfirmed'};
+    };
     globalThis.__connectAcceptanceResetMessageSummary = sourceId => {
       state.set(`source/${sourceId}/messages/summary`, {items: []});
     };
@@ -286,21 +361,15 @@ try {
   await page.locator('#account').fill('user@example.com');
   await page.locator('#password').fill('correct horse');
   await page.evaluate(() => globalThis.__connectAcceptanceFailNextSessionStateWrite());
-  await page.locator('#login').click();
-  await page.locator('#notice').getByText('保存设备会话失败', {exact: false}).waitFor();
-  const partialSession = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
-  const pendingSource = partialSession.state['sources/index'][0];
-  assert.equal(partialSession.state[`source/${pendingSource.id}/session/metadata`], undefined);
-  assert.equal(partialSession.secrets[`source/${pendingSource.id}/session/access`], undefined);
-  assert.equal(partialSession.secrets[`source/${pendingSource.id}/session/renewal`], undefined);
-  assert.equal(await page.locator('#view-account').isVisible(), true);
-  await page.locator('#password').fill('correct horse');
   await page.evaluate(() => globalThis.__connectAcceptanceFailNextSubscriptionList());
   await page.locator('#login').click();
   await page.locator('#view-subscriptions').waitFor({state: 'visible'});
   assert.equal(await page.locator('#password').inputValue(), '');
   assert.match(await page.locator('#notice').textContent(), /设备已授权.*提交加密请求.*通过代理内核/u);
   const authorized = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  const pendingSource = authorized.state['sources/index'][0];
+  assert.equal(authorized.secrets[`source/${pendingSource.id}/session/access`], undefined);
+  assert.equal(authorized.secrets[`source/${pendingSource.id}/session/renewal`], undefined);
   assert.ok(authorized.state[`source/${pendingSource.id}/session/metadata`]);
   await page.locator('#retrySubscriptions').click();
   assert.match(await page.locator('#subscriptionList').textContent(), /Pro/u);
@@ -384,6 +453,58 @@ try {
   assert.deepEqual(Object.values(scheduled.tasks).map(task => task.intervalSeconds), [3600, 3600, 3600]);
   assert.equal(scheduled.configurationSaves, configurationSavesBeforeIntervalEdit);
 
+  await page.evaluate(id => globalThis.__connectExpire(id), pendingSource.id);
+  await page.locator('#sourceList button', {hasText:'查看连接'}).click();
+  await page.locator('#view-account').waitFor({state:'visible'});
+  await page.locator('#account').fill('user@example.com');
+  await page.locator('#password').fill('correct horse');
+  await page.locator('#login').click();
+  await page.locator('#view-subscriptions').waitFor({state:'visible'});
+  const beforeConfirm = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.ok(Object.values(beforeConfirm.tasks).every(t => t.lastAttempt?.state === 'unconfirmed'));
+  await page.locator('#bindSubscription').click();
+  await page.locator('#view-complete').waitFor({state:'visible'});
+  const recovered = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.equal(recovered.state[`source/${pendingSource.id}/subscription/binding`].remote_subscription_id, '8');
+  assert.equal(Object.values(recovered.tasks).filter(t=>!t.lastAttempt).length, 3);
+  await page.evaluate(() => globalThis.__lostDevice());
+  await page.locator('#reauthorize').click();
+  await page.locator('#account').fill('user@example.com');
+  await page.locator('#password').fill('correct horse');
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#login').click();
+  await page.locator('#view-subscriptions').waitFor({state:'visible',timeout:8000});
+  const reissued=await page.evaluate(()=>globalThis.__connectAcceptanceSnapshot());
+  assert.equal(reissued.recoveredLogin,true);
+  const root = `source/${pendingSource.id}/`;
+  assert.notEqual(reissued.state[root+'device/identity'].device_id,recovered.state[root+'device/identity'].device_id);
+  assert.equal(reissued.state[root+'subscription/binding'].remote_subscription_id,'8');
+  assert.ok(!JSON.stringify(reissued.secrets).includes('correct horse'));
+  await page.locator('#bindSubscription').click();
+  await page.locator('#view-complete').waitFor({state:'visible'});
+  await page.evaluate(() => globalThis.__regeneratedKey());
+  await page.locator('#reauthorize').click();
+  await page.locator('#account').fill('user@example.com');
+  await page.locator('#password').fill('correct horse');
+  page.once('dialog', dialog => dialog.accept());
+  await page.locator('#login').click();
+  await page.locator('#view-subscriptions').waitFor({state:'visible',timeout:8000});
+  const regenerated = await page.evaluate(()=>globalThis.__connectAcceptanceSnapshot());
+  assert.notEqual(regenerated.state[root+'device/identity'].device_id,reissued.state[root+'device/identity'].device_id);
+  assert.equal(regenerated.state[root+'subscription/binding'].remote_subscription_id,'8');
+  await page.locator('#bindSubscription').click();
+  await page.locator('#view-complete').waitFor({state:'visible'});
+  await page.evaluate(() => globalThis.__failMessages());
+  await page.locator('#syncNow').click();
+  await page.locator('#notice').getByText('消息同步失败',{exact:false}).waitFor();
+  const failedMessages = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.deepEqual(Object.values(failedMessages.tasks).filter(t=>t.lastAttempt).map(t=>t.action.split('.')[0]),['messages']);
+  await page.evaluate(() => globalThis.__disableUsage());
+  await page.locator('#syncNow').click();
+  await page.locator('#notice').getByText('流量信息更新失败',{exact:false}).waitFor();
+  const separate = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.deepEqual(Object.values(separate.tasks).filter(t=>t.lastAttempt).map(t=>t.action.split('.')[0]),['usage']);
+  await page.locator('#backCompleteSources').click();
   await page.evaluate(() => globalThis.__connectAcceptanceSetCommunication(false));
   await page.locator('#sourceList button', {hasText: '查看连接'}).click();
   await page.locator('#view-service').waitFor({state: 'visible'});
@@ -397,7 +518,8 @@ try {
   assert.ok(snapshot.calls.some(call => call.method === 'configured_request' &&
     call.args.url.endsWith('/exchange') && call.args.route === 'core'));
   assert.equal(snapshot.state[`source/${source.id}/subscription/binding`].id, 'connect:panel-example:8');
-  assert.equal(snapshot.state[`source/${source.id}/messages/summary`].items[0].message_id, '9');
+  assert.equal(snapshot.state[`source/${source.id}/messages/summary`].unread, 0);
+  assert.ok(!JSON.stringify(snapshot.state[`source/${source.id}/messages/summary`]).includes('title'));
   assert.equal(snapshot.messageRead, true);
   assert.equal(Object.values(snapshot.secrets).includes('correct horse'), false);
   const applied = snapshot.calls.find(call => call.method === 'subscription_apply');

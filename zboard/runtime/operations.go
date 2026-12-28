@@ -16,9 +16,9 @@ func (runtime *connectRuntime) dispatch(ctx context.Context, state *providerStat
 	var value any
 	var code string
 	switch request.Operation {
-	case "authorization.password":
+	case "authorization.password", "authorization.password-resumable":
 		value, code = runtime.authorizePassword(ctx, state, request, now)
-	case "authorization.renew":
+	case "authorization.renew", "authorization.renew-resumable", "authorization.resume":
 		value, code = runtime.renewAuthorization(state, request, now)
 	case "authorization.revoke-device":
 		value, code = runtime.revokeDevice(state, request, now)

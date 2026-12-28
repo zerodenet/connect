@@ -141,9 +141,10 @@ four-byte big-endian length:
 This transcript avoids a dependency on a JSON canonicalization convention. Implementations MUST
 preserve the exact `body` bytes for proof verification.
 
-Authorization kinds are fixed: `password` for `authorization.password`, `renewal` for
-`authorization.renew`, `admin` for `authorization.clear-all`, and `access` for every other encrypted
-operation. `capabilities.get` is discovery-only and is never sent through exchange.
+Use `password` for `authorization.password` and `authorization.password-resumable`,
+`renewal` for `authorization.renew` and `authorization.renew-resumable`, `recovery` for
+`authorization.resume`, `admin` for `authorization.clear-all` and `access` for the remaining encrypted
+operations. `capabilities.get` is discovery-only and is never sent through exchange.
 
 ## Inner response
 
@@ -175,6 +176,41 @@ Renewal credentials rotate on every successful `authorization.renew`. A byte-ide
 the original request ID returns the cached new credential pair. Reuse with another request ID is
 `reauthorization_required`; it MUST NOT create another session. Revocation immediately invalidates
 both credential classes for the selected device.
+
+The ZBoard adapter returns `unauthorized` for expired access on an otherwise valid device.
+The client may renew and retry a read once. Expired or already consumed renewal credentials
+require `reauthorization_required`. A revoked device returns `authorization_revoked`.
+Transport failures alone do not establish revocation.
+
+### Optional device-bound recovery
+
+Discovery advertises three additional operations. Use a resumable operation only when both it
+and `authorization.resume` are advertised. Existing operations and the signed envelope are unchanged.
+
+- `authorization.password-resumable` accepts the password body plus `recovery_token` and an
+  optional `expected_user_id`. A nonempty expected ID must match the authenticated account before
+  a device or session can be replaced. A conflict of account or source returns `conflict`.
+  For the verified same account and source, an existing ID with a different key returns
+  `reauthorization_required`. Only explicit confirmation permits registration under a fresh ID.
+- `authorization.renew-resumable` takes a body containing only `recovery_token`.
+- `authorization.resume` takes the previous recovery token as its credential and a distinct new
+  `recovery_token` in the body. Success rotates both credentials and the recovery token. All three
+  operations return the normal credential pair and expirations.
+
+Each token is 32 fresh random bytes encoded in unpadded Base64URL. The client saves the candidate
+in its encrypted vault before dispatch. The provider records only its digest and expiry, in the same
+transaction as the session. One token is valid per session for at most 24 hours and never beyond
+the renewal deadline. Recovery requires the original signed source, device ID, device key, active
+device and matching global and user epochs. A later successful rotation or login replaces the
+digest. Reuse, absence or expiry of the recovery token returns an authenticated `not_found` for
+that candidate. Revocation still takes precedence. A gateway error cannot establish either result.
+
+The client may replay an identical sealed renewal within the request lifetime. After restart,
+loss of the response handle or expiry, use a new signed recovery exchange. Retain earlier live
+candidates across ambiguous transport failures. When the outcome of a recovery exchange is
+unknown, resend the same old and new token pair in a fresh envelope after the old envelope expires.
+If the old token is then absent, check its possible successor. Never persist a password or a sealed password
+request. Recovery does not make an old renewal credential reusable.
 
 ## P0 operation payloads
 

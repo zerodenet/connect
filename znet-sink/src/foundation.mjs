@@ -1,3 +1,4 @@
+import {sessionUsable} from './session.mjs';
 import {scheduledSync} from './background.mjs';
 import {buildOverviewWidget} from './widget.mjs';
 
@@ -81,9 +82,12 @@ export default function connectComponent() {
   const sources = parseStored('sources/index') || [];
   const configured = Array.isArray(sources) && sources.length > 0;
   const sourceStateKey = (source, suffix) => `source/${source.id}/${suffix}`;
-  const hasSession = sources.some((source) => typeof state[sourceStateKey(source, 'session/metadata')] === 'string');
+  const active = sources.filter(source => sessionUsable(parseStored(sourceStateKey(source, 'session/metadata')),
+    Math.floor((Number(invocation.now_unix_ms) || 0) / 1000)));
+  const hasSession = active.length > 0;
+  const ready = active.some(source => Boolean(parseStored(sourceStateKey(source, 'subscription/binding'))?.remote_subscription_id));
   const hasBinding = sources.some((source) => typeof state[sourceStateKey(source, 'subscription/binding')] === 'string');
-  const hasMessages = sources.some((source) => typeof state[sourceStateKey(source, 'messages/summary')] === 'string');
+  const hasMessages = active.some((source) => typeof state[sourceStateKey(source, 'messages/summary')] === 'string');
   const usageError = sources.map((source) => parseStored(sourceStateKey(source, 'subscription/usage_error')))
     .find((value) => typeof value?.message === 'string');
   const hasUsageSync = sources.some((source) => Number.isSafeInteger(parseStored(sourceStateKey(source, 'subscription/usage_checked_at'))));
@@ -114,7 +118,7 @@ export default function connectComponent() {
       schema_version: 1,
       product_id: 'org.zerodenet.connect',
       adapter: 'znet-sink',
-      phase: hasBinding ? 'ready' : hasSession ? 'needs-subscription' : configured ? 'needs-interactive-setup' : 'needs-configuration',
+      phase: ready ? 'ready' : hasSession ? 'needs-subscription' : hasBinding ? 'needs-authorization' : configured ? 'needs-interactive-setup' : 'needs-configuration',
       sources: sources.map((source) => ({id: source.id, name: source.name, origin: source.origin, network_path: source.network_path})),
       checks,
       capability_gap: null,
@@ -157,8 +161,8 @@ export default function connectComponent() {
   }
   if (invocation.action === 'lifecycle.host_start') {
     return envelope({
-      restored: hasSession || hasBinding,
-      reason: hasBinding ? 'ready' : hasSession ? 'subscription_required' : configured ? 'interactive_setup_required' : 'source_not_configured',
+      restored: hasSession,
+      reason: ready ? 'ready' : hasSession ? 'subscription_required' : configured ? 'interactive_setup_required' : 'source_not_configured',
     });
   }
   const scheduledActions = [

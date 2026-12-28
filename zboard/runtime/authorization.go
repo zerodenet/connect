@@ -18,8 +18,10 @@ const (
 )
 
 type passwordBody struct {
-	Account    string `json:"account"`
-	DeviceName string `json:"device_name"`
+	ExpectedUserID string `json:"expected_user_id,omitempty"`
+	RecoveryToken  string `json:"recovery_token,omitempty"`
+	Account        string `json:"account"`
+	DeviceName     string `json:"device_name"`
 }
 
 type revokeBody struct {
@@ -29,6 +31,9 @@ type revokeBody struct {
 func (runtime *connectRuntime) authorizePassword(ctx context.Context, state *providerState, request protocolv1.RequestMessage, now time.Time) (any, string) {
 	var body passwordBody
 	if decodeBody(request.Body, &body) != nil || strings.TrimSpace(body.Account) == "" || len(body.Account) > 128 || len(body.DeviceName) > 80 {
+		return nil, "invalid_request"
+	}
+	if !validRecoveryToken(request, body.RecoveryToken) {
 		return nil, "invalid_request"
 	}
 	host, err := runtime.openHost()
@@ -46,8 +51,21 @@ func (runtime *connectRuntime) authorizePassword(ctx context.Context, state *pro
 	if principal.ID == "" {
 		return nil, "temporary_unavailable"
 	}
-	if existing, ok := state.Devices[request.DeviceID]; ok && (existing.UserID != principal.ID || existing.SourceID != request.SourceID || existing.PublicKey != request.DevicePublicKey) {
+	if body.ExpectedUserID != "" && body.ExpectedUserID != principal.ID {
 		return nil, "conflict"
+	}
+	if existing, ok := state.Devices[request.DeviceID]; ok {
+		if existing.UserID != principal.ID || existing.SourceID != request.SourceID {
+			return nil, "conflict"
+		}
+		if existing.PublicKey != request.DevicePublicKey {
+			// A legacy client may have silently regenerated its local key.
+			// Require a new ID, never modify the old device in place.
+			if request.Operation == "authorization.password-resumable" && body.ExpectedUserID == principal.ID {
+				return nil, "reauthorization_required"
+			}
+			return nil, "conflict"
+		}
 	}
 	epochs := domain.Epochs{Global: state.GlobalEpoch, User: state.UserEpochs[principal.ID]}
 	device, err := domain.NewPasswordAuthorizedDevice(domain.PasswordAuthorization{
@@ -57,16 +75,33 @@ func (runtime *connectRuntime) authorizePassword(ctx context.Context, state *pro
 	if err != nil {
 		return nil, "invalid_request"
 	}
-	state.Devices[device.ID] = device
-	for id, session := range state.Sessions {
-		if session.DeviceID == device.ID {
-			delete(state.Sessions, id)
-		}
+	return runtime.issueWithRecovery(state, device, principal.Admin, now, body.RecoveryToken)
+}
+
+func validRecoveryToken(req protocolv1.RequestMessage, token string) bool {
+	switch req.Operation {
+	case "authorization.password-resumable", "authorization.renew-resumable", "authorization.resume":
+		b, err := decodeBytes(token, 32)
+		return err == nil && encodeBytes(b) == token && token != req.Authorization.Credential
+	default:
+		return token == ""
 	}
-	return runtime.issueSession(state, device, principal.Admin, now)
+}
+
+func (s *sessionRecord) setRecovery(token string, now time.Time) {
+	s.RecoveryHash = ""
+	s.RecoveryExpiresAt = 0
+	if token != "" {
+		s.RecoveryHash = hashString(token)
+		s.RecoveryExpiresAt = now.Add(24 * time.Hour).Unix()
+	}
 }
 
 func (runtime *connectRuntime) issueSession(state *providerState, device domain.DeviceRecord, admin bool, now time.Time) (any, string) {
+	return runtime.issueWithRecovery(state, device, admin, now, "")
+}
+
+func (runtime *connectRuntime) issueWithRecovery(state *providerState, device domain.DeviceRecord, admin bool, now time.Time, token string) (any, string) {
 	access, err := randomSecret()
 	if err != nil {
 		return nil, "temporary_unavailable"
@@ -85,6 +120,14 @@ func (runtime *connectRuntime) issueSession(state *providerState, device domain.
 		AccessHash: hashString(access), AccessExpiresAt: now.Add(accessLifetime).Unix(),
 		RenewalHash: hashString(renewal), RenewalExpiresAt: now.Add(renewalLifetime).Unix(),
 	}
+	session.setRecovery(token, now)
+	// Allocate all credentials before replacing the existing device session.
+	state.Devices[device.ID] = device
+	for id, old := range state.Sessions {
+		if old.DeviceID == device.ID {
+			delete(state.Sessions, id)
+		}
+	}
 	state.Sessions[session.ID] = session
 	return map[string]any{
 		"user_id": device.UserID, "device_id": device.ID,
@@ -94,7 +137,16 @@ func (runtime *connectRuntime) issueSession(state *providerState, device domain.
 }
 
 func (runtime *connectRuntime) renewAuthorization(state *providerState, request protocolv1.RequestMessage, now time.Time) (any, string) {
-	if !requireEmptyBody(request.Body) {
+	var token string
+	if request.Operation == "authorization.renew-resumable" || request.Operation == "authorization.resume" {
+		var body struct {
+			Token string `json:"recovery_token"`
+		}
+		if decodeBody(request.Body, &body) != nil || !validRecoveryToken(request, body.Token) {
+			return nil, "invalid_request"
+		}
+		token = body.Token
+	} else if !requireEmptyBody(request.Body) {
 		return nil, "invalid_request"
 	}
 	id, session, code := authenticateSession(state, request, now)
@@ -113,6 +165,7 @@ func (runtime *connectRuntime) renewAuthorization(state *providerState, request 
 	session.AccessExpiresAt = now.Add(accessLifetime).Unix()
 	session.RenewalHash = hashString(renewal)
 	session.RenewalExpiresAt = now.Add(renewalLifetime).Unix()
+	session.setRecovery(token, now)
 	state.Sessions[id] = session
 	device := state.Devices[session.DeviceID].RecordActivity(now)
 	state.Devices[session.DeviceID] = device
@@ -226,6 +279,10 @@ func authenticateSession(state *providerState, request protocolv1.RequestMessage
 			matches = session.RenewalHash == wantHash
 			expiresAt = session.RenewalExpiresAt
 		}
+		if request.Authorization.Kind == "recovery" {
+			matches = request.Operation == "authorization.resume" && session.RecoveryHash == wantHash && session.RecoveryExpiresAt > now.Unix()
+			expiresAt = session.RenewalExpiresAt
+		}
 		if !matches {
 			continue
 		}
@@ -238,13 +295,27 @@ func authenticateSession(state *providerState, request protocolv1.RequestMessage
 		}
 		current := domain.Epochs{Global: state.GlobalEpoch, User: state.UserEpochs[session.UserID]}
 		binding := domain.SessionBinding{DeviceID: session.DeviceID, UserID: session.UserID, SourceID: session.SourceID, Epochs: session.Epochs, ExpiresAt: time.Unix(expiresAt, 0)}
-		if !device.Accepts(binding, current, now) {
+		if !device.Authorizes(binding, current) {
 			return "", sessionRecord{}, "authorization_revoked"
+		}
+		if !now.Before(binding.ExpiresAt) {
+			if request.Authorization.Kind == "renewal" {
+				return "", sessionRecord{}, "reauthorization_required"
+			}
+			return "", sessionRecord{}, "unauthorized"
 		}
 		if request.Authorization.Kind == "admin" && !session.Admin {
 			return "", sessionRecord{}, "forbidden"
 		}
 		return id, session, ""
+	}
+	// Revocation removes sessions. Only classify the matching signed device.
+	if device, ok := state.Devices[request.DeviceID]; ok && device.RevokedAt != nil &&
+		request.DevicePublicKey == device.PublicKey && request.SourceID == device.SourceID {
+		return "", sessionRecord{}, "authorization_revoked"
+	}
+	if request.Authorization.Kind == "recovery" {
+		return "", sessionRecord{}, "not_found"
 	}
 	if request.Authorization.Kind == "renewal" {
 		return "", sessionRecord{}, "reauthorization_required"

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import connectComponent from '../src/foundation.mjs';
+import {messageIndex} from '../src/session.mjs';
 
 const backgroundSource = await readFile(new URL('../src/background.mjs', import.meta.url), 'utf8');
 const runComponent = context => {
@@ -96,12 +97,16 @@ test('scheduled actions refresh usage, binding and messages separately within th
   let reportedUsedBytes = 375;
   let postedNotification = null;
   let notificationFailureCode = '';
+  let gatewayFailure = false;
   let revokeAuthorization = false;
   let currentOperation = '';
   const subscriptionRequests = [];
   let responseRequestId = '';
   let callsInInvocation = 0;
   let renewAccess = false;
+  let record = null;
+  let missingRecord = false;
+  let staleBinding = false;
   const scheduledTasks = new Map();
   const hostSdkCall = raw => {
     const call = JSON.parse(raw);
@@ -113,13 +118,31 @@ test('scheduled actions refresh usage, binding and messages separately within th
       case 'persistent_secret_get': {
         const values = {
           'source/source-1/trust/provider': pin,
+          'source/source-1/session/current':record,
           'source/source-1/session/access': renewAccess ? null : 'access-token',
           'source/source-1/session/renewal': 'renewal-token',
         };
         const value = values[call.arguments.key];
         return ok(value == null ? null : {valueBase64: Buffer.from(value).toString('base64')});
       }
-      case 'persistent_secret_put': return ok(true);
+      case 'persistent_secret_compare_exchange':
+        if (Buffer.from(record || '').toString('base64') !== call.arguments.expectedBase64) return ok(false);
+        record = Buffer.from(call.arguments.valueBase64,'base64').toString('utf8');
+        return ok(true);
+      case 'storage_put':
+        assert.equal(call.arguments.area,'cache');
+        return ok(true);
+      case 'storage_compare_exchange': {
+        const {key,expected,updates} = call.arguments;
+        if (staleBinding || pluginInput.state[key] !== expected) return ok(false);
+        for (const [name,value] of Object.entries(updates)) {
+          if (value == null) delete pluginInput.state[name];
+          else pluginInput.state[name]=value;
+        }
+        return ok(true);
+      }
+      case 'storage_get':
+        return ok(staleBinding ? null : pluginInput.state[call.arguments.key]);
       case 'persistent_secret_delete': return ok(true);
       case 'schedule_list': return ok([...scheduledTasks.values()]);
       case 'schedule_put':
@@ -139,6 +162,7 @@ test('scheduled actions refresh usage, binding and messages separately within th
       }
       case 'configured_request': {
         if (call.arguments.url.endsWith('/capabilities')) return ok({status: 200, headers: {}, body: JSON.stringify(capabilities)});
+        if (gatewayFailure) return ok({status: 401, headers: {}, body: JSON.stringify({error: 'authorization_revoked'})});
         const envelope = JSON.parse(call.arguments.body);
         responseRequestId = envelope.request_id;
         return ok({status: 200, headers: {}, body: JSON.stringify({
@@ -155,7 +179,7 @@ test('scheduled actions refresh usage, binding and messages separately within th
           ? {subscription_id: 'subscription-1', used_bytes: reportedUsedBytes, total_bytes: 1000, expire_at_unix_ms: 1800000000000}
           : operation === 'subscriptions.get-content'
             ? (unchanged ? {not_modified: true, revision: 'rev-2'}
-              : {not_modified: false, content: subscriptionContent, display_name: 'Primary', format: 'znet-sink', revision: 'rev-2'})
+              : {subscription_id:'subscription-1', not_modified: false, content: subscriptionContent, display_name: 'Primary', format: 'znet-sink', revision: 'rev-2'})
           : {messages: [{message_id: 'message-1', title: 'Hello', published_at: now, read_at: null}]};
         return ok({plaintextBase64: Buffer.from(JSON.stringify({
           protocol_version: 1, operation, request_id: responseRequestId,
@@ -168,13 +192,14 @@ test('scheduled actions refresh usage, binding and messages separately within th
       }
       case 'subscription_apply':
         appliedSubscription = call.arguments;
-        managedUsage = null;
+        // The host preserves quota when updating existing content.
         return ok({id: 'managed-1', name: 'Panel / Primary'});
       case 'subscription_metadata_update':
         metadataUpdate = call.arguments;
         managedUsage = call.arguments.usage;
         return ok({id: 'managed-1', usedBytes: 375, totalBytes: 1000});
       case 'subscription_sync_complete':
+        if (missingRecord) return JSON.stringify({version:1,ok:false,error:{code:'not_found'}});
         assert.deepEqual(call.arguments, {
           providerId: origin, remoteSubscriptionId: 'subscription-1', revision: 'rev-2',
         });
@@ -226,19 +251,18 @@ test('scheduled actions refresh usage, binding and messages separately within th
   assert.equal(scheduledTasks.get('connect-usage-source-1').intervalSeconds, 900);
   assert.equal(messageResult.value.unread, 1);
   const decodeState = value => JSON.parse(Buffer.from(value, 'base64').toString('utf8'));
-  assert.equal(decodeState(result.state_updates['source/source-1/subscription/binding']).revision, 'rev-2');
-  assert.deepEqual(decodeState(result.state_updates['source/source-1/subscription/applied_revision']), {
+  assert.equal(decodeState(pluginInput.state['source/source-1/subscription/binding']).revision, 'rev-2');
+  assert.deepEqual(decodeState(pluginInput.state['source/source-1/subscription/applied_revision']), {
     remote_subscription_id: 'subscription-1', revision: 'rev-2',
   });
   assert.equal(subscriptionRequests[0].known_revision, null,
     'legacy binding without an applied marker must force one durable re-apply');
   assert.equal(decodeState(messageResult.state_updates['source/source-1/messages/summary']).items[0].message_id, 'message-1');
   assert.equal(methods.filter(method => method === 'subscription_apply').length, 1);
-  assert.equal(methods.filter(method => method === 'subscription_metadata_update').length, 2);
-  assert.ok(methods.lastIndexOf('subscription_metadata_update') > methods.lastIndexOf('subscription_apply'));
+  assert.equal(methods.filter(method => method === 'subscription_metadata_update').length, 1);
   assert.deepEqual(managedUsage, {usedBytes: 375, totalBytes: 1000, expireAtUnixMs: 1800000000000});
   assert.deepEqual(metadataUpdate.usage, {usedBytes: 375, totalBytes: 1000, expireAtUnixMs: 1800000000000});
-  assert.equal(decodeState(usageResult.state_updates['source/source-1/subscription/usage_checked_at']), now * 1000);
+  assert.equal(decodeState(pluginInput.state['source/source-1/subscription/usage_checked_at']), now * 1000);
   assert.equal(appliedSubscription.format, 'znet-sink');
   assert.equal(Buffer.from(appliedSubscription.content, 'base64').toString('utf8'), rawSubscription);
   assert.equal(methods.filter(method => method === 'notification_post').length, 1);
@@ -268,12 +292,19 @@ test('scheduled actions refresh usage, binding and messages separately within th
   assert.equal(repeatMessages.value.ok, true);
   assert.equal(methods.filter(method => method === 'notification_post').length, notificationCount);
 
+  gatewayFailure = true;
+  const savedRecord = record;
+  const rejected = runScheduled('messages');
+  assert.equal(rejected.value.retryable, true);
+  assert.equal(record, savedRecord);
+  gatewayFailure = false;
   revokeAuthorization = true;
   const revoked = runScheduled('messages');
   assert.equal(revoked.value.ok, false);
   assert.equal(revoked.value.retryable, false);
   assert.equal(revoked.state_updates['source/source-1/session/metadata'], null);
-  assert.ok(methods.includes('persistent_secret_delete'));
+  assert.equal(JSON.parse(record).invalid, true);
+  record = null;
   revokeAuthorization = false;
   notificationFailureCode = '';
 
@@ -282,10 +313,6 @@ test('scheduled actions refresh usage, binding and messages separately within th
   assert.equal(encodedResult.value.ok, true);
   assert.equal(appliedSubscription.content, subscriptionContent);
 
-  pluginInput.state['source/source-1/subscription/binding'] = Buffer.from(
-    result.state_updates['source/source-1/subscription/binding'], 'base64').toString('utf8');
-  pluginInput.state['source/source-1/subscription/applied_revision'] = Buffer.from(
-    result.state_updates['source/source-1/subscription/applied_revision'], 'base64').toString('utf8');
   unchanged = true;
   const appliesBefore = methods.filter(method => method === 'subscription_apply').length;
   const metadataBefore = methods.filter(method => method === 'subscription_metadata_update').length;
@@ -323,19 +350,37 @@ test('scheduled actions refresh usage, binding and messages separately within th
   assert.equal(missingCapability.value.updated, false);
   assert.equal(missingCapability.value.reason, 'provider_capability_unavailable');
   assert.equal(methods.filter(method => method === 'subscription_metadata_update').length, metadataBeforeMissingCapability);
-  assert.match(decodeState(missingCapability.state_updates['source/source-1/subscription/usage_error']).message, /暂时无法显示流量和到期时间/);
+  assert.match(decodeState(pluginInput.state['source/source-1/subscription/usage_error']).message, /暂时无法显示流量和到期时间/);
   capabilities.operations.splice(usageOperation, 0, 'subscriptions.usage');
 
   contentUnavailable = false;
+  missingRecord = true;
+  assert.equal(runScheduled('sync').value.ok,false);
+  assert.equal(pluginInput.state['source/source-1/subscription/applied_revision'],undefined);
+  missingRecord = false;
+  unchanged = false;
+  assert.equal(runScheduled('sync').value.ok,true);
+  assert.equal(subscriptionRequests.at(-1).known_revision,null);
+  assert.ok(pluginInput.state['source/source-1/subscription/applied_revision']);
   unchanged = true;
   renewAccess = true;
   pluginInput.state['source/source-1/session/metadata'] = JSON.stringify({
     user_id: 'user-1', device_id: 'device-1', access_expires_at: now - 1, renewal_expires_at: now + 7200,
   });
-  for (const kind of ['usage', 'sync', 'messages']) {
+  staleBinding = true;
+  const count = methods.filter(m => m === 'subscription_apply').length;
+  unchanged = false;
+  assert.equal(runScheduled('sync').value.ok,false);
+  assert.equal(methods.filter(m => m === 'subscription_apply').length,count);
+  staleBinding = false;
+  record = null;
+  scheduledTasks.clear();
+  for (const kind of ['sync', 'usage', 'messages']) {
     const renewed = runScheduled(kind);
     assert.equal(renewed.value.ok, true);
-    assert.ok(methods.includes('persistent_secret_put'));
+    assert.ok(methods.includes('persistent_secret_compare_exchange'));
+    assert.equal(JSON.parse(record).access_credential, 'new-access');
+    record = null;
   }
 });
 
@@ -364,8 +409,8 @@ test('provider component reports persisted non-secret setup progress without rem
   const configuration = {provider_origins:'["https://panel.example.com"]'};
   const state = {
     'sources/index':JSON.stringify([{id:'source-1', name:'Panel', origin:'https://panel.example.com', network_path:'direct'}]),
-    'source/source-1/session/metadata':'opaque-base64',
-    'source/source-1/subscription/binding':'opaque-base64',
+    'source/source-1/session/metadata':JSON.stringify({user_id:'u', device_id:'d', renewal_expires_at:4000000000}),
+    'source/source-1/subscription/binding':JSON.stringify({remote_subscription_id:'1'}),
     'source/source-1/messages/summary':'opaque-base64',
   };
   const result = runComponent({pluginInput: {configuration, state, invocation: {action: 'status.get'}}});
@@ -414,4 +459,38 @@ test('password authorization never returns or persists the submitted password', 
   assert.equal(result.value.code, 'interactive_page_required');
   assert.deepEqual(Object.keys(result.state_updates), []);
   assert.equal(JSON.stringify(result).includes(secret), false);
+});
+
+test('sixteen sources with long Chinese titles fit runtime state after a full message sync', () => {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
+  const sources = Array.from({length:16},(_,i)=>({
+    id:'source-'+i.toString(16).padStart(32,'0'),name:'来源'.repeat(40),
+    origin:`https://panel-${i}.example.com`,network_path:'direct',sync_interval_seconds:900,
+  }));
+  const state = {'sources/index':encode(sources)};
+  const now = 1800000000000;
+  for (const {id,name} of sources) {
+    const root = 'source/'+id+'/';
+    const device_id = 'device-'+id.slice(-32);
+    const binding = {remote_subscription_id:'123456789',revision:'f'.repeat(64)};
+    const messages = Array.from({length:20},(_,i) => ({
+      message_id:String(1000000000000000000n+BigInt(i)),title:'消'.repeat(53),read_at:null,published_at:now/1000,
+    }));
+    state[root+'device/identity'] = encode({device_id,source_id:id,public_key:'a'.repeat(43)});
+    state[root+'session/metadata'] = encode({user_id:'user',device_id,access_expires_at:now/1000+900,renewal_expires_at:now/1000+3600});
+    state[root+'subscription/binding'] = encode({...binding,id:'c'.repeat(64),name,user_id:'user'});
+    state[root+'subscription/applied_revision'] = encode(binding);
+    state[root+'subscription/last_sync'] = encode(now);
+    state[root+'subscription/usage'] = encode({used_bytes:10,total_bytes:100,expire_at_unix_ms:now+1000,checked_at:now});
+    state[root+'subscription/usage_checked_at'] = encode(now);
+    const summary=messageIndex(messages,now);
+    assert.equal(summary.items.length,20);
+    assert.equal(JSON.stringify(summary).includes('消'),false);
+    state[root+'messages/summary'] = encode(summary);
+  }
+  const size = Buffer.byteLength(JSON.stringify(state));
+  assert.ok(size > 8192 && size < 192*1024);
+  const result = runComponent({pluginInput:{state,invocation:{action:'lifecycle.host_start',now_unix_ms:now}}});
+  assert.equal(result.value.restored,true);
+  assert.equal(result.value.reason,'ready');
 });

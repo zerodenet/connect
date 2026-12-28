@@ -20,7 +20,8 @@
     "renewal_credential",
     "subscription_content",
     "message_body",
-    "business_error_detail"
+    "business_error_detail",
+    "recovery_token"
   ],
   "operations": [
     {
@@ -106,6 +107,24 @@
       "session": "access",
       "idempotency": "request-id",
       "response_sensitivity": "private"
+    },
+    {
+      "id": "authorization.password-resumable",
+      "session": "password",
+      "idempotency": "request-id-with-recovery",
+      "response_sensitivity": "secret"
+    },
+    {
+      "id": "authorization.renew-resumable",
+      "session": "renewal",
+      "idempotency": "request-id-with-recovery",
+      "response_sensitivity": "secret"
+    },
+    {
+      "id": "authorization.resume",
+      "session": "recovery",
+      "idempotency": "request-id-with-recovery",
+      "response_sensitivity": "secret"
     }
   ],
   "errors": [

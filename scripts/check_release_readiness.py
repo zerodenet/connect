@@ -24,7 +24,8 @@ def main():
         )
     value = json.loads(path.read_text())
     if value.get("accepted") is not True or set(value.get("checks", [])) != REQUIRED:
-        raise SystemExit("Connect package build is blocked: release readiness is incomplete")
+        reason = value.get("blocked_reason") or "release readiness is incomplete"
+        raise SystemExit(f"Connect package build is blocked: {reason}")
     baselines = value.get("host_baselines")
     if not isinstance(baselines, dict) or set(baselines) != HOSTS:
         raise SystemExit("Connect package build is blocked: clean host baselines are missing")

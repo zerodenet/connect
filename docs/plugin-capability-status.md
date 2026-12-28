@@ -1,7 +1,7 @@
 # Connect plugin capability status
 
-This status separates code owned by Connect from capabilities owned by an installation host. The
-accepted baseline uses committed host implementations; no Connect acceptance modifies host source.
+The current plugin requires a committed ZNet Sink host with atomic vault replacement.
+Existing acceptance results below cover the earlier baseline only.
 
 | Capability | Connect-owned implementation | Clean-host status | Delivery status |
 | --- | --- | --- | --- |
@@ -12,8 +12,8 @@ accepted baseline uses committed host implementations; no Connect acceptance mod
 | Provider messages and unread notification deduplication | implemented for explicit refresh and scheduled sync | read-only message projection available | accepted |
 | Progressive client management UI | implemented; no polling loop, direct browser network call, or persisted password | signed page uses typed host capabilities | accepted |
 | ZBoard account/admin pages | implemented as declared plugin pages using the page bridge | lifecycle and actor context are host governed | accepted |
-| Scheduled renewal/synchronization | implemented through typed SDK calls with retry/checkpoint tests | vault/crypto/subscription/task capabilities available | accepted |
-| Signed package generation | implemented and independently verified | both committed hosts import and execute their packages | accepted for dev publication |
+| Scheduled renewal/synchronization | shared rotation, device recovery and conditional binding | requires updated vault, state and crypto methods | local acceptance only |
+| Signed package generation | implemented and independently verified | new host baselines required | pending |
 
 Current local verification is `make check`: Go domain/runtime tests, Rust wire conformance, Node
 adapter/UI tests, repository boundary checks, and diff validation. Installed-host acceptance is
@@ -25,5 +25,5 @@ ZNET_GUI_ROOT=/path/to/clean/gui make acceptance-znet
 ZBOARD_ROOT=/path/to/clean/zboard ZNET_GUI_ROOT=/path/to/clean/gui make acceptance-cross-host
 ```
 
-The accepted evidence uses the same signed package completing installation, configuration,
+Release evidence requires the same signed package completing installation, configuration,
 authorization, subscription delivery, and message synchronization on unmodified host worktrees.

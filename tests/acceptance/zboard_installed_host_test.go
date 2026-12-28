@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,7 +38,16 @@ const (
 	connectProviderOrigin = "https://panel.example"
 )
 
+func acceptanceMessagePage() []pluginv1.ProjectedMessage {
+	items := make([]pluginv1.ProjectedMessage, 20)
+	for i := range items {
+		items[i] = pluginv1.ProjectedMessage{ID: big.NewInt(int64(1000 + i)).String(), Title: string(bytes.Repeat([]byte("订阅通知"), 9)), Severity: "info", Revision: 3, PublishedAt: 1799086710}
+	}
+	return items
+}
+
 type connectAcceptanceHost struct {
+	fullSize       bool
 	t              *testing.T
 	accountCalls   int
 	messageRead    bool
@@ -92,7 +102,12 @@ func (host *connectAcceptanceHost) CallPluginHost(_ context.Context, pluginID, c
 		if json.Unmarshal(payload, &request) != nil || request.PrincipalID != connectPrincipalID || request.Format != "znet-sink" {
 			return badPayload()
 		}
-		content := "version: 1\nproxies: []\n"
+		content := `{"outbounds":[{"tag":"direct","protocol":{"type":"direct"}}],"route":{"rules":[],"final":{"type":"direct"}}}`
+		if host.fullSize {
+			// Match the host's zero delivery and exercise the complete VM byte path.
+			content = base64.StdEncoding.EncodeToString([]byte(content + string(bytes.Repeat([]byte(" "), 512*1024))))
+			request.Format = "zero"
+		}
 		digest := sha256.Sum256([]byte(content))
 		return encode([]pluginv1.ProjectedSubscription{{
 			ID: host.subscriptionID, DisplayName: "Pro", Format: request.Format,
@@ -104,7 +119,12 @@ func (host *connectAcceptanceHost) CallPluginHost(_ context.Context, pluginID, c
 		if json.Unmarshal(payload, &request) != nil || request.PrincipalID != connectPrincipalID || request.SubscriptionID != host.subscriptionID || request.Format != "znet-sink" {
 			return badPayload()
 		}
-		content := "version: 1\nproxies: []\n"
+		content := `{"outbounds":[{"tag":"direct","protocol":{"type":"direct"}}],"route":{"rules":[],"final":{"type":"direct"}}}`
+		if host.fullSize {
+			// Match the host's zero delivery and exercise the complete VM byte path.
+			content = base64.StdEncoding.EncodeToString([]byte(content + string(bytes.Repeat([]byte(" "), 512*1024))))
+			request.Format = "zero"
+		}
 		digest := sha256.Sum256([]byte(content))
 		if request.KnownRevision == "r1" {
 			return encode(pluginv1.ProjectedSubscription{
@@ -131,6 +151,9 @@ func (host *connectAcceptanceHost) CallPluginHost(_ context.Context, pluginID, c
 		var request pluginv1.MessageListRequest
 		if json.Unmarshal(payload, &request) != nil || request.PrincipalID != connectPrincipalID || request.Limit != 20 {
 			return badPayload()
+		}
+		if host.fullSize {
+			return encode(pluginv1.MessagePage{Items: acceptanceMessagePage()})
 		}
 		return encode(pluginv1.MessagePage{Items: []pluginv1.ProjectedMessage{{
 			ID: "9", Title: "Notice", Severity: "info", Revision: 3, PublishedAt: 2,
@@ -245,7 +268,7 @@ func TestConnectInstalledHostEndToEnd(t *testing.T) {
 	assertConnectOKContains(t, client, manager, "account.me", access, map[string]any{}, `"user_id":"`+connectPrincipalID+`"`)
 	assertConnectOKContains(t, client, manager, "account.me", access, map[string]any{}, `"email":"user@example.com"`)
 	assertConnectOKContains(t, client, manager, "subscriptions.list", access, map[string]any{}, `"subscription_id":"7"`)
-	assertConnectOKContains(t, client, manager, "subscriptions.get-content", access, map[string]any{"subscription_id": "7", "known_revision": nil}, `"content":"version: 1\nproxies: []\n"`)
+	assertConnectOKContains(t, client, manager, "subscriptions.get-content", access, map[string]any{"subscription_id": "7", "known_revision": nil}, `"content":"{\"outbounds\"`)
 	assertConnectOKContains(t, client, manager, "subscriptions.usage", access, map[string]any{"subscription_id": "7"}, `"used_bytes":375`)
 	assertConnectOKContains(t, client, manager, "subscriptions.usage", access, map[string]any{"subscription_id": "7"}, `"expire_at_unix_ms":1800000000000`)
 	assertConnectOKContains(t, client, manager, "messages.list", access, map[string]any{"cursor": nil, "limit": 20}, `"message_id":"9"`)
@@ -277,7 +300,7 @@ func TestConnectInstalledHostEndToEnd(t *testing.T) {
 	if !process.client.Exited() {
 		t.Fatal("Connect process survived host disable")
 	}
-	if _, err := manager.HandlePublicRoute(context.Background(), "GET", connectCapabilities, "", nil); !errors.Is(err, ErrRouteNotFound) {
+	if _, err := manager.HandlePublicRoute(context.Background(), &pluginv1.HTTPRequest{Method: "GET", Path: connectCapabilities}); !errors.Is(err, ErrRouteNotFound) {
 		t.Fatalf("disabled Connect route remained reachable: %v", err)
 	}
 }
@@ -293,7 +316,7 @@ func TestConnectInstalledHostServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager, _, _ := testManager(t, map[string]string{"zerodenet": publicKey})
-	host := &connectAcceptanceHost{t: t, subscriptionID: "7"}
+	host := &connectAcceptanceHost{t: t, subscriptionID: "7", fullSize: true}
 	manager.SetHostServices(host)
 	installation, err := importFixture(t, manager, packageBytes)
 	if err != nil {
@@ -304,16 +327,38 @@ func TestConnectInstalledHostServer(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The seed login below uses the manager directly. The first HTTP POST
+	// from the signed VM must renew, recover its lost reply and then sync.
+	var exchangeMu sync.Mutex
+	var firstRequest, firstResponse []byte
+	recovered := false
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, readErr := io.ReadAll(io.LimitReader(request.Body, MaxPublicRouteBodyBytes+1))
 		if readErr != nil {
 			http.Error(writer, "invalid body", http.StatusBadRequest)
 			return
 		}
-		response, routeErr := manager.HandlePublicRoute(request.Context(), request.Method, request.URL.Path, request.Header.Get("content-type"), body)
+		response, routeErr := manager.HandlePublicRoute(request.Context(), &pluginv1.HTTPRequest{Method: request.Method, Path: request.URL.Path, ContentType: request.Header.Get("content-type"), Body: body})
 		if routeErr != nil {
 			http.Error(writer, "route unavailable", http.StatusNotFound)
 			return
+		}
+		if request.Method == http.MethodPost && request.URL.Path == connectExchange {
+			exchangeMu.Lock()
+			defer exchangeMu.Unlock()
+			if firstRequest == nil {
+				if response.Status != http.StatusOK {
+					t.Error("first exchange did not complete")
+				}
+				firstRequest, firstResponse = bytes.Clone(body), bytes.Clone(response.Body)
+				panic(http.ErrAbortHandler) // drop after the provider has committed
+			}
+			if !recovered {
+				if !bytes.Equal(body, firstRequest) || !bytes.Equal(response.Body, firstResponse) {
+					t.Error("the client or provider changed the rotation on recovery")
+				}
+				recovered = true
+			}
 		}
 		writer.Header().Set("content-type", response.ContentType)
 		writer.WriteHeader(response.Status)
@@ -366,21 +411,26 @@ func TestConnectInstalledHostServer(t *testing.T) {
 		"provider_id": server.URL, "identity_key_id": discovery.IdentityKeyID,
 		"identity_public_key": discovery.IdentityPublicKey, "identity_fingerprint": discovery.IdentityFingerprint,
 	})
+	legacyItems := []map[string]any{}
+	for _, item := range acceptanceMessagePage() {
+		legacyItems = append(legacyItems, map[string]any{"message_id": item.ID, "title": item.Title, "published_at": item.PublishedAt, "read_at": nil})
+	}
+	legacyPage := mustConnectAcceptanceJSON(t, map[string]any{"items": legacyItems, "unread": 20})
 	fixture := map[string]any{
 		"configuration": map[string]string{"provider_origins": mustConnectAcceptanceJSON(t, []any{server.URL})},
 		"state": map[string]string{
-			"sources/index":                   mustConnectAcceptanceJSON(t, []any{source}),
+			"sources/index":                   mustConnectAcceptanceJSON(t, []any{source, map[string]any{"id": "source-2", "name": "Other", "origin": "https://other.example", "network_path": "direct"}}),
 			"source/source-1/device/identity": mustConnectAcceptanceJSON(t, map[string]any{"device_id": "device-1", "source_id": "source-1"}),
 			"source/source-1/session/metadata": mustConnectAcceptanceJSON(t, map[string]any{
 				"user_id": credentials.UserID, "device_id": credentials.DeviceID,
-				"access_expires_at": credentials.AccessExpiresAt, "renewal_expires_at": credentials.RenewalExpiresAt,
+				// Exercise legacy credential migration and renewal in the installed VM.
+				"access_expires_at": time.Now().Unix() - 1, "renewal_expires_at": credentials.RenewalExpiresAt,
 			}),
 			"source/source-1/subscription/binding": mustConnectAcceptanceJSON(t, map[string]any{
 				"id": "managed-1", "name": "Acceptance ZBoard / Pro", "remote_subscription_id": "7", "revision": "r1",
 			}),
-			"source/source-1/messages/summary": mustConnectAcceptanceJSON(t, map[string]any{
-				"items": []any{map[string]any{"message_id": "9", "title": "Notice", "published_at": 2, "read_at": nil}},
-			}),
+			"source/source-1/messages/summary": legacyPage,
+			"source/source-2/messages/summary": legacyPage,
 		},
 		"vault_base64": map[string]string{
 			"source/source-1/trust/provider":  base64.StdEncoding.EncodeToString(pinRaw),
@@ -389,7 +439,7 @@ func TestConnectInstalledHostServer(t *testing.T) {
 			"keys/connect-device-source-1":    base64.StdEncoding.EncodeToString(seed),
 		},
 		"scheduled_action": "lifecycle.scheduled.messages.source-1",
-		"expected":         map[string]any{"ok": true, "unread": float64(1)},
+		"expected":         map[string]any{"ok": true, "unread": float64(20)},
 	}
 	fixtureRaw, _ := json.MarshalIndent(fixture, "", "  ")
 	if err := os.WriteFile(readyPath, append(fixtureRaw, '\n'), 0o600); err != nil {
@@ -399,6 +449,11 @@ func TestConnectInstalledHostServer(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Minute)
 	for {
 		if _, err := os.Stat(stopPath); err == nil {
+			exchangeMu.Lock()
+			defer exchangeMu.Unlock()
+			if !recovered || host.accountCalls != 1 {
+				t.Fatalf("expected one login and confirmed renewal recovery")
+			}
 			return
 		} else if !os.IsNotExist(err) {
 			t.Fatal(err)
@@ -505,7 +560,7 @@ func assertConnectPages(t *testing.T, manager *Manager) {
 
 func discoverConnectClient(t *testing.T, manager *Manager, expectedOrigin string) (connectAcceptanceClient, connectAcceptanceDiscovery) {
 	t.Helper()
-	response, err := manager.HandlePublicRoute(context.Background(), "GET", connectCapabilities, "", nil)
+	response, err := manager.HandlePublicRoute(context.Background(), &pluginv1.HTTPRequest{Method: "GET", Path: connectCapabilities})
 	if err != nil || response.Status != 200 || response.ContentType != "application/json" {
 		t.Fatalf("Connect capability discovery failed: %#v %v", response, err)
 	}
@@ -564,7 +619,7 @@ func (client connectAcceptanceClient) seal(t *testing.T, operation string, autho
 
 func (client connectAcceptanceClient) exchange(t *testing.T, manager *Manager, call connectAcceptanceSealedCall) ([]byte, protocolv1.ResponseMessage) {
 	t.Helper()
-	response, err := manager.HandlePublicRoute(context.Background(), "POST", connectExchange, "application/json", call.raw)
+	response, err := manager.HandlePublicRoute(context.Background(), &pluginv1.HTTPRequest{Method: "POST", Path: connectExchange, ContentType: "application/json", Body: call.raw})
 	if err != nil || response.Status != 200 {
 		t.Fatalf("Connect exchange failed: %#v %v", response, err)
 	}
