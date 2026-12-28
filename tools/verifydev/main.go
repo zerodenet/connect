@@ -67,10 +67,25 @@ type sinkPermission struct {
 	Capability string `json:"capability"`
 }
 
+type sinkWidget struct {
+	ID          string `json:"id"`
+	ComponentID string `json:"component_id"`
+	Action      string `json:"action"`
+}
+
+func validSinkSurfaces(surfaces []string, widgets []sinkWidget) bool {
+	const page = "znet-sink.ui.management.v1"
+	const widget = "znet-sink.ui.widget.v1"
+	return len(surfaces) == 2 &&
+		((surfaces[0] == page && surfaces[1] == widget) || (surfaces[0] == widget && surfaces[1] == page)) &&
+		len(widgets) == 1 && widgets[0] == (sinkWidget{ID: "connect-overview", ComponentID: "provider-source", Action: "widget.overview"})
+}
+
 type sinkApplication struct {
-	Host       string `json:"host"`
-	PluginID   string `json:"plugin_id"`
-	Version    string `json:"version"`
+	Widgets    []sinkWidget `json:"widgets"`
+	Host       string       `json:"host"`
+	PluginID   string       `json:"plugin_id"`
+	Version    string       `json:"version"`
 	Components []struct {
 		ID       string `json:"id"`
 		Manifest string `json:"manifest"`
@@ -263,8 +278,7 @@ func verifySink(path, version string, key ed25519.PublicKey) error {
 		return err
 	}
 	if registration.ProductID != "org.zerodenet.connect" || registration.ID != "org.zerodenet.connect.znet-sink" ||
-		registration.Publisher.ID != "zerodenet" || registration.Publisher.PublicKey != base64.StdEncoding.EncodeToString(key) ||
-		strings.Join(registration.Surfaces, ",") != "znet-sink.ui.management.v1" {
+		registration.Publisher.ID != "zerodenet" || registration.Publisher.PublicKey != base64.StdEncoding.EncodeToString(key) {
 		return errors.New("embedded local-install registration differs")
 	}
 	var document sinkApplication
@@ -273,6 +287,9 @@ func verifySink(path, version string, key ed25519.PublicKey) error {
 	}
 	if document.Host != "znet-sink" || document.PluginID != "org.zerodenet.connect.znet-sink" || document.Version != version || len(document.Components) != 1 {
 		return errors.New("package identity, version, or components differ")
+	}
+	if !validSinkSurfaces(registration.Surfaces, document.Widgets) {
+		return errors.New("signed application surfaces or overview widget differ")
 	}
 	if len(files) != len(document.Files)+2 {
 		return errors.New("application package has undeclared files")
@@ -301,6 +318,10 @@ func verifySink(path, version string, key ed25519.PublicKey) error {
 			manifest.PluginID != document.PluginID || manifest.ComponentID != component.ID || manifest.Version != version ||
 			manifest.Runtime != "javascript-module-v1" || !bytes.Equal(hash(files[component.Entry]), decodeHex(manifest.SourceSHA256)) {
 			return errors.New("component identity or source digest differs")
+		}
+		if len(files["components/provider-source/widget.mjs"]) == 0 ||
+			!bytes.Contains(files[component.Entry], []byte("from './widget.mjs'")) {
+			return errors.New("signed overview module is missing")
 		}
 		if len(files["components/provider-source/background.mjs"]) == 0 ||
 			!bytes.Contains(files[component.Entry], []byte("from './background.mjs'")) {

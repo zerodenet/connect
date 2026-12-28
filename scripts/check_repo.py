@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+from generate_marketplace_entry import validate_sink_surfaces
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -76,6 +78,21 @@ assert set(targets["znet-sink"]["surfaces"]) == {
     "znet-sink.ui.management.v1",
     "znet-sink.ui.widget.v1",
 }
+surfaces = load("znet-sink/package/registration.template.json")["surfaces"]
+assert set(surfaces) == set(targets["znet-sink"]["surfaces"])
+validate_sink_surfaces(surfaces, sink_app["widgets"])
+for invalid, widgets in [
+    (surfaces[:1], sink_app["widgets"]),
+    (surfaces + ["unsupported"], sink_app["widgets"]),
+    (surfaces + surfaces[:1], sink_app["widgets"]),
+    (surfaces, []),
+    (surfaces, [dict(sink_app["widgets"][0], action="other")]),
+]:
+    try:
+        validate_sink_surfaces(invalid, widgets)
+    except ValueError:
+        continue
+    raise AssertionError("invalid widget registration accepted")
 assert (ROOT / "znet-sink/ui/management.html").is_file()
 assert (ROOT / "znet-sink/ui/style.css").is_file()
 assert (ROOT / "znet-sink/ui/page.js").is_file()

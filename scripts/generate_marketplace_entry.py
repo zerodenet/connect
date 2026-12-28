@@ -15,7 +15,7 @@ OPERATING_SYSTEMS = {"any", "linux", "darwin", "windows", "android", "ios"}
 ARCHITECTURES = {"any", "amd64", "arm64"}
 SURFACES = {
     "zboard": {"admin", "public", "account"},
-    "znet-sink": {"znet-sink.ui.management.v1"},
+    "znet-sink": {"znet-sink.ui.management.v1", "znet-sink.ui.widget.v1"},
 }
 ID = re.compile(r"[a-z0-9][a-z0-9._-]{1,159}")
 SEMVER = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
@@ -200,6 +200,16 @@ def read_zboard(path):
             "signature": signature["signature"]}
 
 
+def validate_sink_surfaces(surfaces, widgets):
+    require(strings(surfaces, 80) and set(surfaces) == SURFACES["znet-sink"],
+            "embedded registration surface differs")
+    require(isinstance(widgets, list) and len(widgets) == 1 and isinstance(widgets[0], dict)
+            and widgets[0].get("id") == "connect-overview"
+            and widgets[0].get("component_id") == "provider-source"
+            and widgets[0].get("action") == "widget.overview",
+            "signed overview widget differs")
+
+
 def read_znet_sink(path):
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
@@ -232,7 +242,10 @@ def read_znet_sink(path):
             require(set(registration["capabilities"]) == capabilities,
                     "embedded registration capability ceiling differs")
             surfaces = registration["surfaces"]
-            require(surfaces == ["znet-sink.ui.management.v1"], "embedded registration surface differs")
+            validate_sink_surfaces(surfaces, root.get("widgets"))
+            require("components/provider-source/widget.mjs" in indexed
+                    and archive.read("components/provider-source/widget.mjs"),
+                    "signed overview module is missing")
             require(any(page.get("id") == "manage" and page.get("kind") == "management"
                         and archive.read(page["entry"]) and all(archive.read(script) for script in page.get("scripts", []))
                         for page in root.get("pages", [])), "signed management page is missing")
