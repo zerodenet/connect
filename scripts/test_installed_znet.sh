@@ -34,6 +34,7 @@ plugin_target=${CARGO_TARGET_DIR:-"$gui_root/src-tauri/target"}
   "$accept_root/connect.zspkg" "$accept_root/release.json" "$accept_root/registration.json"
 
 ZNET_EXTERNAL_PLUGIN_PACKAGE="$accept_root/connect.zspkg" \
+ZNET_EXTERNAL_PLUGIN_PROBE='{"action":"status.get","expected":{"phase":"needs-configuration"}}' \
 ZNET_EXTERNAL_PLUGIN_ID="org.zerodenet.connect.znet-sink" \
   cargo test --manifest-path "$manifest_path" \
     external_local_package_import_runs_in_vm_when_requested \

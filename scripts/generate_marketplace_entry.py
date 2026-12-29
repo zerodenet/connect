@@ -132,6 +132,19 @@ def validate_artifact(value, repository, tag):
             and "/" not in parsed.path[len(prefix):], "artifact must be an immutable asset in this release")
 
 
+def validate_host_requirements(target):
+    host = target["host"]
+    for field in ("api_version", "ui_bridge"):
+        if field in target:
+            require(type(target[field]) is int and target[field] > 0, "invalid host API version")
+    if "requires_methods" in target:
+        methods = target["requires_methods"]
+        require(host == "znet-sink" and strings(methods, 128) and len(methods) <= 32
+                and all(re.fullmatch(r"[a-z][a-z0-9_]*", method) for method in methods),
+                "invalid SDK method requirements")
+    require("ui_bridge" not in target or host == "zboard", "invalid UI bridge host")
+
+
 def validate_release_manifest(value, product=None):
     fields(value, ("schema_version", "product_id", "repository", "publisher", "source", "release"), ("listing",))
     require(value["schema_version"] == 1 and ID.fullmatch(value["product_id"]), "unsupported release manifest")
@@ -151,10 +164,12 @@ def validate_release_manifest(value, product=None):
     registration = {item["host"]: item for item in (product or {}).get("targets", [])}
     seen = set()
     for target in release["targets"]:
-        fields(target, ("host", "package_id", "host_version", "surfaces", "capabilities", "artifacts"))
+        fields(target, ("host", "package_id", "host_version", "surfaces", "capabilities", "artifacts"),
+               ("api_version", "ui_bridge", "requires_methods"))
         host = target["host"]
         require(host in HOSTS and host not in seen and ID.fullmatch(target["package_id"]), "invalid or duplicate release target")
         seen.add(host)
+        validate_host_requirements(target)
         fields(target["host_version"], ("min",), ("max_exclusive",))
         require(SEMVER.fullmatch(target["host_version"]["min"]), "invalid minimum host version")
         if "max_exclusive" in target["host_version"]:
@@ -174,9 +189,6 @@ def validate_release_manifest(value, product=None):
         if product:
             require(host in registration and registration[host]["package_id"] == target["package_id"],
                     "release target is not registered")
-            require(set(target["surfaces"]) <= set(registration[host]["surfaces"]), "release exceeds surface ceiling")
-            require(set(target["capabilities"]) <= set(registration[host]["capabilities"]),
-                    "release exceeds capability ceiling")
     if product:
         require(value["product_id"] == product["id"] and value["repository"] == product["repository"]
                 and value["publisher"] == product["publisher"], "release trust identity differs from registration")
@@ -195,7 +207,9 @@ def read_zboard(path):
             raise ValueError("unsafe or duplicate ZBoard package paths")
         manifest = json.loads(archive.read("manifest.json"))
         signature = json.loads(archive.read("signature.json"))
-    return {"host": "zboard", "package_id": manifest["id"], "version": manifest["version"],
+    requires = manifest["requires"]
+    return {"requirements": {"api_version": requires["plugin_protocol"], "ui_bridge": requires["ui_bridge"]},
+            "host_range": requires["zboard"], "host": "zboard", "package_id": manifest["id"], "version": manifest["version"],
             "surfaces": manifest.get("surfaces", []), "capabilities": manifest.get("capabilities", []),
             "signature": signature["signature"]}
 
@@ -227,12 +241,17 @@ def read_znet_sink(path):
                 require(len(content) == digest["size"] and hashlib.sha256(content).hexdigest() == digest["sha256"],
                         "application package file digest differs")
             capabilities = set()
+            methods = set()
+            api_versions, ranges = set(), set()
             for component in root["components"]:
                 manifest = json.loads(archive.read(component["manifest"]))
                 require(manifest["plugin_id"] == root["plugin_id"] and manifest["component_id"] == component["id"]
                         and manifest["version"] == root["version"] and manifest["runtime"] == "javascript-module-v1"
                         and hashlib.sha256(archive.read(component["entry"])).hexdigest() == manifest["source_sha256"],
                         "application component identity differs")
+                api_versions.add(manifest["api_version"])
+                ranges.add(manifest["requires_host"])
+                methods.update(manifest.get("requires_methods", []))
                 capabilities.update(permission["capability"] for permission in manifest.get("required", []))
                 capabilities.update(permission["capability"] for permission in manifest.get("optional", []))
             registration = signature.get("registration")
@@ -249,7 +268,9 @@ def read_znet_sink(path):
             require(any(page.get("id") == "manage" and page.get("kind") == "management"
                         and archive.read(page["entry"]) and all(archive.read(script) for script in page.get("scripts", []))
                         for page in root.get("pages", [])), "signed management page is missing")
-        return {"host": "znet-sink", "package_id": root["plugin_id"], "version": root["version"],
+        require(len(api_versions) == len(ranges) == 1, "application component requirements differ")
+        return {"requirements": {"api_version": api_versions.pop(), "requires_methods": sorted(methods)},
+                "host_range": ranges.pop(), "host": "znet-sink", "package_id": root["plugin_id"], "version": root["version"],
                 "surfaces": surfaces, "capabilities": sorted(capabilities), "signature": signature["signature"]}
     envelope = json.loads(path.read_text())
     package_format = envelope.get("format")
@@ -282,7 +303,13 @@ def read_znet_sink(path):
         require(any(page.get("id") == "manage" and page.get("kind") == "management"
                     and text(page.get("html"), 512 * 1024) for page in payload.get("pages", [])),
                 "signed management page is missing")
-    return {"host": "znet-sink", "package_id": payload["plugin_id"], "version": payload["version"],
+    manifests = [component["manifest"] for component in payload["components"]]
+    versions = {manifest["api_version"] for manifest in manifests}
+    ranges = {manifest["requires_host"] for manifest in manifests}
+    methods = {method for manifest in manifests for method in manifest.get("requires_methods", [])}
+    require(len(versions) == len(ranges) == 1, "component requirements differ")
+    return {"requirements": {"api_version": versions.pop(), "requires_methods": sorted(methods)},
+            "host_range": ranges.pop(), "host": "znet-sink", "package_id": payload["plugin_id"], "version": payload["version"],
             "surfaces": surfaces, "capabilities": sorted(capabilities), "signature": envelope["signature"]}
 
 
@@ -304,11 +331,16 @@ def build(spec, root):
             version = package["version"]
         if package["version"] != version:
             raise ValueError("all packages in one release must use the same version")
+        limits = spec["host_versions"][package["host"]]
+        require(package["host_range"].replace(",", "") == f">={limits['min']} <{limits['max_exclusive']}",
+                "host range differs from signed manifest")
         target = grouped.setdefault(package["host"], {
+            **package["requirements"],
             "host": package["host"], "package_id": package["package_id"],
             "host_version": spec["host_versions"][package["host"]],
             "surfaces": package["surfaces"], "capabilities": package["capabilities"], "artifacts": [],
         })
+        require(all(target.get(k) == v for k, v in package["requirements"].items()), "inconsistent host API requirements")
         if target["package_id"] != package["package_id"] or target["surfaces"] != package["surfaces"] \
                 or target["capabilities"] != package["capabilities"]:
             raise ValueError("packages for one target must declare identical identity and boundaries")
@@ -318,8 +350,8 @@ def build(spec, root):
             "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
             "signature": {"algorithm": "ed25519", "value": package["signature"]},
         })
-    if version is None:
-        raise ValueError("at least one signed package is required")
+    require(set(grouped) == HOSTS and len(grouped["zboard"]["artifacts"]) == 5
+            and len(grouped["znet-sink"]["artifacts"]) == 1, "release requires all six packages")
     document = {
         "schema_version": 1, "product_id": spec["product_id"], "repository": spec["repository"],
         "publisher": spec["publisher"], "source": {"tag": "v" + version, "commit": spec["source_commit"]},

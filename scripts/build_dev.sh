@@ -2,18 +2,11 @@
 set -eu
 
 version=${1:-}
-if [ -z "$version" ]; then
-  echo "usage: make dev VERSION=0.0.1-dev.YYYYMMDDHHMM or VERSION=0.0.2-dev.YYYYMMDDHHMM; make release VERSION=0.0.1" >&2
-  exit 2
-fi
-
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+(cd "$repo_root/scripts" && python3 -c 'import sys; from prepare_dev import channel_for; channel_for(sys.argv[1])' "$version")
 gui_root=${ZNET_GUI_ROOT:-"$repo_root/../../rust/gui"}
 gui_manifest="$gui_root/src-tauri/Cargo.toml"
-case "$version" in
-  *.zboard) zboard_only=true ;;
-  *) zboard_only=false; test -f "$gui_manifest" ;;
-esac
+test -f "$gui_manifest"
 published_at=${PUBLISHED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
 source_commit=$(git -C "$repo_root" rev-parse HEAD)
 
@@ -73,18 +66,14 @@ package_zboard darwin-amd64
 package_zboard darwin-arm64
 package_zboard windows-amd64
 
-if "$zboard_only"; then
-  sink_package=--zboard-only
-else
-  cargo build --manifest-path "$gui_manifest" -p znet-plugin-sandbox --bin znet-plugin --locked
-  plugin_target=${CARGO_TARGET_DIR:-"$gui_root/src-tauri/target"}
-  "$plugin_target/debug/znet-plugin" pack \
-    "$repo_root/.build/znet-sink" \
-    "$repo_root/.local/publisher.seed" \
-    "$sink_package" \
-    "$sink_metadata" \
-    "$repo_root/.build/znet-sink-registration.json"
-fi
+cargo build --manifest-path "$gui_manifest" -p znet-plugin-sandbox --bin znet-plugin --locked
+plugin_target=${CARGO_TARGET_DIR:-"$gui_root/src-tauri/target"}
+"$plugin_target/debug/znet-plugin" pack \
+  "$repo_root/.build/znet-sink" \
+  "$repo_root/.local/publisher.seed" \
+  "$sink_package" \
+  "$sink_metadata" \
+  "$repo_root/.build/znet-sink-registration.json"
 
 python3 "$repo_root/scripts/generate_marketplace_entry.py" \
   "$repo_root/.build/release-build.json" \
@@ -99,8 +88,5 @@ for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64;
 done
 go -C "$repo_root" run ./tools/verifydev "$@"
 
-shift 3
-if ! "$zboard_only"; then
-  set -- "$@" "$sink_package"
-fi
-shasum -a 256 "$@" "$repo_root/dist/marketplace-entry.json"
+shasum -a 256 "$repo_root"/dist/org.zerodenet.connect.zboard-"${version}"-*.zbplugin \
+  "$sink_package" "$repo_root/dist/marketplace-entry.json"

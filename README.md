@@ -67,7 +67,6 @@ ZBoard packages plus one ZNet Sink package only when `zboard/release-readiness.j
 accepted committed host baselines. Publication still requires a release tag and a successful GitHub
 workflow; a local build alone is not a published Connect release.
 
-For a provider-only dev release use `make dev VERSION=0.0.2-dev.YYYYMMDDHHMM.zboard`.
-Push the matching `v0.0.2-dev.YYYYMMDDHHMM.zboard` tag to publish the five signed ZBoard
-packages, checksums and a marketplace entry targeting only ZBoard. This path skips the desktop
-packager and keeps existing ZNet Sink releases available. The timestamp is UTC.
+Use one tag per release, such as `v1.2.3`, `v1.2.3-rc.1` or `v1.2.3-dev.202612281200`.
+The release workflow signs all six packages together. Each host selects its own compatible
+target. Published versions are immutable. Use a new tag for corrections.

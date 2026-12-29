@@ -8,7 +8,14 @@ import shutil
 from prepare_znet_app import stage as stage_znet_app
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = re.compile(r"(?:0\.0\.1(?:-dev\.[0-9]{12})?|0\.0\.2-dev\.[0-9]{12}(?:\.zboard)?)")
+NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(?:dev\.[1-9][0-9]{{11}}|rc\.{NUMBER}))?")
+
+
+def channel_for(version):
+    if not VERSION.fullmatch(version) or len(version) > 64:
+        raise ValueError("expected MAJOR.MINOR.PATCH with optional -dev.YYYYMMDDHHMM or -rc.N")
+    return version.split("-", 1)[1].split(".", 1)[0] if "-" in version else "stable"
 
 
 def load(relative):
@@ -20,14 +27,6 @@ def write(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
-def release_spec(zboard_only):
-    release = load("marketplace/release-build.template.json")
-    if zboard_only:
-        release["artifacts"] = [item for item in release["artifacts"] if item["path"].endswith(".zbplugin")]
-        release["host_versions"] = {"zboard": release["host_versions"]["zboard"]}
-    return release
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", required=True)
@@ -36,8 +35,7 @@ def main():
     parser.add_argument("--published-at", required=True)
     args = parser.parse_args()
 
-    if not VERSION.fullmatch(args.version):
-        raise SystemExit("version must be 0.0.1 or match a supported 0.0.1/0.0.2 dev version")
+    channel = channel_for(args.version)
     if not re.fullmatch(r"[a-f0-9]{40}", args.source_commit) or args.source_commit == "0" * 40:
         raise SystemExit("source commit must be a real full Git SHA")
     try:
@@ -71,7 +69,6 @@ def main():
         shutil.rmtree(build)
     (ROOT / "dist").mkdir(exist_ok=True)
 
-    channel = "dev" if "-dev." in args.version else "stable"
     zboard = load("zboard/package/manifest.template.json")
     zboard.update({
         "name": "Connect",
@@ -96,16 +93,14 @@ def main():
         }
         write(zboard_root / "manifest.json", platform_manifest)
 
-    zboard_only = args.version.endswith(".zboard")
-    if not zboard_only:
-        stage_znet_app(build / "znet-sink", args.version)
-        sink_registration = load("znet-sink/package/registration.template.json")
-        sink_registration["publisher"]["public_key"] = args.public_key
-        write(build / "znet-sink-registration.json", sink_registration)
+    stage_znet_app(build / "znet-sink", args.version)
+    sink_registration = load("znet-sink/package/registration.template.json")
+    sink_registration["publisher"]["public_key"] = args.public_key
+    write(build / "znet-sink-registration.json", sink_registration)
 
     listing = load("marketplace/product-registration.template.json")
     listing["publisher"]["public_key"] = args.public_key
-    release = release_spec(zboard_only)
+    release = load("marketplace/release-build.template.json")
     release.update({
         "publisher": listing["publisher"],
         "source_commit": args.source_commit,

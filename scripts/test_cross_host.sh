@@ -120,6 +120,7 @@ while [ ! -s "$accept_root/bootstrap.json" ]; do
 done
 
 ZNET_EXTERNAL_PLUGIN_PACKAGE="$accept_root/connect.zspkg" \
+ZNET_EXTERNAL_PLUGIN_PROBE='{"action":"status.get","expected":{"phase":"needs-configuration"}}' \
 ZNET_EXTERNAL_PLUGIN_ID="org.zerodenet.connect.znet-sink" \
 ZNET_EXTERNAL_PLUGIN_MANAGED_ACCEPTANCE=1 \
 ZNET_EXTERNAL_PLUGIN_BOOTSTRAP="$accept_root/bootstrap.json" \

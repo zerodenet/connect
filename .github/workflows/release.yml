@@ -1,4 +1,4 @@
-name: stable release
+name: Connect release
 
 on:
   push:
@@ -9,12 +9,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: stable-release-${{ github.ref }}
+  group: connect-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build-and-release:
-    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out tagged source
@@ -55,13 +54,14 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "stable tag must match vMAJOR.MINOR.PATCH" >&2
-            exit 1
-          fi
+          channel=$(cd scripts && python3 -c 'import sys; from prepare_dev import channel_for; print(channel_for(sys.argv[1]))' "$version")
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
           published_at=$(date -u -d "@$(git show -s --format=%ct HEAD)" +%Y-%m-%dT%H:%M:%SZ)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "published_at=$published_at" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: make check
 
       - name: Materialize publisher identity
         env:
@@ -77,9 +77,6 @@ jobs:
           mkdir -p .local
           printf '%s\n' "$CONNECT_PUBLISHER_PRIVATE_KEY" > .local/publisher.key
           go run ./tools/keyderive .local/publisher.key .local/publisher.key.pub
-
-      - name: Test
-        run: make check
 
       - name: Build and verify signed packages
         env:
@@ -112,6 +109,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.release.outputs.version }}
+          CHANNEL: ${{ steps.release.outputs.channel }}
         shell: bash
         run: |
           set -euo pipefail
@@ -119,11 +117,12 @@ jobs:
           mapfile -t assets < <(find dist -maxdepth 1 -type f \( \
             -name '*.zbplugin' -o -name '*.zspkg' -o -name '*.json' -o -name 'SHA256SUMS' \
           \) -print | sort)
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --clobber
-          else
-            gh release create "$tag" "${assets[@]}" \
-              --verify-tag \
-              --title "Connect $VERSION" \
-              --notes "Signed Connect release for ZBoard and ZNet Sink with device authorization, managed subscription synchronization, and read-only provider messages."
-          fi
+          test "${#assets[@]}" -eq 9
+          jq -e --arg version "$VERSION" --arg channel "$CHANNEL" '
+            .release.version == $version and .release.channel == $channel and
+            ([.release.targets[].host] | sort) == ["zboard","znet-sink"]' dist/marketplace-entry.json
+          flags=()
+          if [[ "$CHANNEL" != stable ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" "${assets[@]}" --verify-tag "${flags[@]}" \
+            --title "Connect $VERSION" \
+            --notes "Signed Connect packages for ZBoard and ZNet Sink. Each host checks compatibility independently."

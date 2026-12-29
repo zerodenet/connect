@@ -15,7 +15,7 @@
       "max_exclusive": "0.1.0"
     },
     "znet-sink": {
-      "min": "0.0.2",
+      "min": "0.0.3",
       "max_exclusive": "0.1.0"
     }
   },

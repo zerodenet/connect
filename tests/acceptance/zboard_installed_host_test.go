@@ -427,7 +427,7 @@ func TestConnectInstalledHostServer(t *testing.T) {
 				"access_expires_at": time.Now().Unix() - 1, "renewal_expires_at": credentials.RenewalExpiresAt,
 			}),
 			"source/source-1/subscription/binding": mustConnectAcceptanceJSON(t, map[string]any{
-				"id": "managed-1", "name": "Acceptance ZBoard / Pro", "remote_subscription_id": "7", "revision": "r1",
+				"id": "managed-1", "name": "Acceptance ZBoard / Pro", "remote_subscription_id": "7", "revision": nil,
 			}),
 			"source/source-1/messages/summary": legacyPage,
 			"source/source-2/messages/summary": legacyPage,
@@ -438,8 +438,18 @@ func TestConnectInstalledHostServer(t *testing.T) {
 			"source/source-1/session/renewal": base64.StdEncoding.EncodeToString([]byte(credentials.Renewal)),
 			"keys/connect-device-source-1":    base64.StdEncoding.EncodeToString(seed),
 		},
-		"scheduled_action": "lifecycle.scheduled.messages.source-1",
-		"expected":         map[string]any{"ok": true, "unread": float64(20)},
+		"managed_actions": []any{
+			[]any{"lifecycle.scheduled.sync.source-1", map[string]any{"ok": true, "changed": true}},
+			[]any{"lifecycle.scheduled.sync.source-1", map[string]any{"ok": true, "changed": false}},
+			[]any{"lifecycle.scheduled.usage.source-1", map[string]any{"ok": true, "updated": true}},
+			[]any{"lifecycle.scheduled.usage.source-1", map[string]any{"ok": true, "updated": true}},
+		},
+		"state_contains":       map[string]string{"source/source-1/messages/summary": "checked_at"},
+		"managed_state_equals": map[string]string{"source/source-1/subscription/usage_error": "null"},
+		"managed_usage":        []int64{375, 1000, 1800000000000},
+		"managed_calls":        []int{1, 2, 1},
+		"scheduled_action":     "lifecycle.scheduled.messages.source-1",
+		"expected":             map[string]any{"ok": true, "unread": float64(20)},
 	}
 	fixtureRaw, _ := json.MarshalIndent(fixture, "", "  ")
 	if err := os.WriteFile(readyPath, append(fixtureRaw, '\n'), 0o600); err != nil {
