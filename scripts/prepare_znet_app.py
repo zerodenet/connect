@@ -29,6 +29,7 @@ def stage(output: Path, version: str, registration_out: Path | None = None, publ
     shutil.copy2(ROOT / "znet-sink/src/session.mjs", component_root / "session.mjs")
     ui_root = output / "ui/manage"
     ui_root.mkdir(parents=True)
+    shutil.copy2(ROOT / "znet-sink/ui/icon.png", ui_root.parent / "icon.png")
     shutil.copy2(ROOT / "znet-sink/ui/management.html", ui_root / "index.html")
     shutil.copy2(ROOT / "znet-sink/ui/style.css", ui_root / "style.css")
     # Management pages are classic scripts. Include the very same session

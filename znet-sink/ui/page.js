@@ -2,21 +2,19 @@
       /* shared-session */
       const component = 'provider-source';
       const initialNavigation = znetPlugin.navigation?.initial?.() || null;
-      const views = ['sources', 'source', 'service', 'account', 'subscriptions', 'complete', 'diagnostics'];
+      const views = ['sources', 'source', 'service', 'account', 'subscriptions', 'complete', 'inbox', 'article', 'diagnostics'];
       const headings = {
-        sources: ['Connect 来源', '添加或管理多个彼此隔离的 ZBoard 来源。'],
-        source: ['连接订阅来源', '第 1 步，共 3 步 · 添加一个兼容的服务地址。'],
-        service: ['确认服务', '第 1 步，共 3 步 · 确认服务支持 Connect。'],
-        account: ['授权设备', '第 2 步，共 3 步 · 使用账号授权当前设备。'],
-        subscriptions: ['选择订阅', '第 3 步，共 3 步 · 选择要由客户端托管的订阅。'],
-        complete: ['Connect 已连接', '此来源已经可以在客户端中使用。'],
-        diagnostics: ['技术诊断', '排查连接问题，不会修改现有设置。'],
+        source: ['添加来源', '输入服务商提供的 ZBoard 站点地址。'],
+        service: ['确认服务', ''],
+        account: ['授权此设备', '第 2 步，共 3 步 · 使用账号授权当前设备。'],
+        subscriptions: ['选择订阅', ''],
       };
       const byId = id => document.getElementById(id);
       let latest = null;
       let currentView = 'sources';
       let diagnosticsReturnView = 'sources';
       let requestInFlight = false;
+      let initializing = true;
       let activeAction = null;
       let statusGeneration = 0;
       let networkPath = 'direct';
@@ -26,6 +24,8 @@
       let availableSubscriptions = [];
       let selectedSubscriptionId = null;
       let messageItems = [];
+      let nextCursor = null;
+      let hasHistory = false;
       let sources = [];
       let activeSource = null;
 
@@ -40,9 +40,15 @@
         return interval === 0 ? '手动' : `每 ${syncIntervalLabels.get(interval)}`;
       };
 
+      let lastInterval = 900;
+      byId('autoSync').onclick = () => setSyncInterval(syncIntervalSeconds ? 0 : lastInterval);
+
       function setSyncInterval(value) {
         if (!syncIntervalLabels.has(value)) throw new Error('自动同步间隔无效。');
         syncIntervalSeconds = value;
+        if (value) lastInterval = value;
+        byId('autoSync').setAttribute('aria-checked', String(value > 0));
+        byId('syncIntervals').hidden = value === 0;
         for (const option of document.querySelectorAll('[data-sync-interval]')) {
           option.setAttribute('aria-checked', String(Number(option.dataset.syncInterval) === value));
         }
@@ -139,11 +145,225 @@
         return failures;
       }
 
-      function showView(id) {
+      // Optional host-local navigation, scoped to one open management page.
+      // Never store form fields, credentials or the message body.
+      function rememberView(messageId) {
+        const navigation = znetPlugin.navigation;
+        if (!navigation?.remember) return;
+        if (currentView === 'sources') {
+          void navigation.remember('sources').catch(() => {});
+          return;
+        }
+        const source = activeSource;
+        const inbox = currentView === 'inbox' || (currentView === 'article' && articleReturn === 'inbox');
+        const prefix = {source:'edit.', account:'authorization.', subscriptions:'subscriptions.', service:'service.'}[currentView];
+        const route = source ? (prefix || (inbox ? 'inbox.' : 'overview.')) + source.id
+          : currentView === 'source' ? 'add' : null;
+        void navigation.remember(route, messageId).catch(() => {});
+      }
+
+      let connected = false;
+      let unreadOnly = false;
+      let articleReturn = 'complete';
+      let articleId = null;
+      let articleSequence = [];
+      const preferredSource = 'workspace/last-source';
+      const localTime = date => date.toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'});
+      function shortDate(value) {
+        const date = new Date(value);
+        return date.toDateString() === new Date().toDateString() ? localTime(date) :
+          date.toLocaleDateString('zh-CN', {month: 'short', day: 'numeric',
+            year: date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined});
+      }
+
+      function closeSwitcher() {
+        byId('switchSource').setAttribute('aria-expanded', 'false');
+        byId('sourceOptions').hidden = true;
+      }
+
+      function showView(id, remember = true) {
+        closeSwitcher();
+        const previous = currentView;
+        const changed = currentView !== id;
+        if (changed && currentView === 'account') byId('password').value = '';
         currentView = id;
-        for (const view of views) byId(`view-${view}`).hidden = view !== id;
-        byId('pageTitle').textContent = headings[id][0];
-        byId('pageDescription').textContent = headings[id][1];
+        if (remember) rememberView(id === 'article' ? articleId : undefined);
+        for (const view of views) byId('view-' + view).hidden = view !== id;
+        if (changed) byId('workspaceMain').scrollTop = 0;
+        const setup = ['source', 'service', 'account', 'subscriptions'].includes(id);
+        const settings = id === 'source' && activeSource;
+        byId('setupHeader').hidden = !setup;
+        if (setup) {
+          byId('pageTitle').textContent = settings ? '同步设置' : headings[id][0];
+          byId('pageDescription').textContent = settings ? activeSource.name : headings[id][1];
+          byId('pageDescription').hidden = !byId('pageDescription').textContent;
+        }
+        byId('authOrigin').textContent = activeSource?.origin || '';
+        setNetworkPathOpen(false);
+        byId('save').textContent = activeSource ? '保存设置' : '保存并检查';
+        byId('resetLocal').hidden = !activeSource;
+        byId('identity').hidden = !connected;
+        byId('switchSource').hidden = !activeSource;
+        byId('currentSource').textContent = activeSource?.name || '';
+        byId('sections').hidden = !connected;
+        byId('steps').hidden = connected || !setup || !!settings;
+        [...byId('steps').children].forEach((node, index) => {
+          const step = id === 'subscriptions' ? 2 : id === 'account' ? 1 : 0;
+          node.setAttribute('aria-current', step === index ? 'step' : 'false');
+        });
+        const active = {complete:'home', inbox:'inbox', article:'inbox', sources:'backCompleteSources', source:'manageSource'};
+        for (const button of document.querySelectorAll('aside button')) {
+          const selected = button.id ? button.id === active[id] : id === 'diagnostics';
+          button.setAttribute('aria-current', selected ? 'page' : 'false');
+        }
+        if (settings && changed && previous !== 'diagnostics') fillSettings(activeSource);
+        if (id === 'sources') renderSourceList();
+      }
+
+      function confirmChange(message) {
+        const dialog = byId('confirmation');
+        byId('question').textContent = message;
+        dialog.returnValue = '';
+        return new Promise(resolve => {
+          dialog.addEventListener('close', () => resolve(dialog.returnValue === 'yes'), {once:true});
+          dialog.showModal();
+          byId('cancel').focus();
+        });
+      }
+      byId('cancel').onclick = () => byId('confirmation').close();
+      byId('confirm').onclick = () => byId('confirmation').close('yes');
+
+      function resetWorkspace() {
+        connected = false;
+        latest = null;
+        messageItems = [];
+        articleSequence = [];
+        articleId = null;
+        unreadOnly = false;
+        byId('account').value = '';
+        byId('password').value = '';
+        byId('checks').replaceChildren();
+        byId('diagnostics').textContent = '尚未运行';
+        byId('completeAccount').textContent = '—';
+        byId('subscriptionList').replaceChildren();
+        byId('bindSubscription').disabled = true;
+        byId('messageDetailBody').replaceChildren();
+        byId('messageDetailMeta').textContent = '';
+        byId('messageDetailTitle').textContent = '';
+        byId('continueAccount').hidden = true;
+        byId('serviceTitle').textContent = '正在确认服务';
+        byId('serviceDescription').textContent = '正在验证服务身份和通信能力。';
+        byId('serviceResult').textContent = '正在检测…';
+        byId('serviceSource').textContent = byId('servicePath').textContent = '—';
+        setFirstPage([], null);
+      }
+
+      async function displayUsage() {
+        const usage = await sourceStateGet('subscription/usage').catch(() => null);
+        const valid = usage && Number.isSafeInteger(usage.used_bytes) && usage.used_bytes >= 0 &&
+          Number.isSafeInteger(usage.total_bytes) && usage.total_bytes > 0;
+        byId('usageFacts').hidden = !valid;
+        byId('noUsage').hidden = !!valid;
+        byId('expiry').hidden = !valid || !usage.expire_at_unix_ms;
+        if (!valid) return;
+        const scale = Math.min(4, Math.floor(Math.log(usage.total_bytes) / Math.log(1024)));
+        const unit = ['B', 'KiB', 'MiB', 'GiB', 'TiB'][scale];
+        const amount = bytes => (bytes / 1024 ** scale).toLocaleString('zh-CN', {maximumFractionDigits: 2});
+        byId('remaining').textContent = amount(Math.max(0, usage.total_bytes - usage.used_bytes));
+        byId('unit').textContent = unit;
+        byId('used').textContent = '已用 ' + amount(usage.used_bytes) + ' ' + unit;
+        byId('total').textContent = '共 ' + amount(usage.total_bytes) + ' ' + unit;
+        byId('quota').value = Math.min(1, usage.used_bytes / usage.total_bytes);
+        byId('expires').textContent = new Date(usage.expire_at_unix_ms).toLocaleDateString('zh-CN', {
+          year:'numeric', month:'long', day:'numeric',
+        }) + (usage.expire_at_unix_ms <= Date.now() ? ' 已到期' : ' 到期');
+      }
+
+      async function showOverview() {
+        connected = true;
+        byId('completeSyncInterval').textContent = syncIntervalLabel(activeSource);
+        await displayUsage();
+        showView('complete');
+        await znetPlugin.storage.putJson(component, 'cache', preferredSource, activeSource.id).catch(() => {});
+        await refreshAccountProfile();
+      }
+
+      function openSource(source) {
+        return runRequest(null, async () => {
+          selectSource(source);
+          showView('service', false);
+          notice('正在读取连接状态…');
+          try {
+            await openActiveSource();
+            if (byId('notice').textContent === '正在读取连接状态…') notice('');
+          } catch (error) {
+            showView('sources');
+            notice('打开连接详情失败：' + connectFailure(error), 'error');
+          }
+        });
+      }
+
+      byId('switchSource').onclick = () => {
+        const list = byId('sourceOptions');
+        if (!list.hidden) return closeSwitcher();
+        list.replaceChildren();
+        for (const source of sources) {
+          const option = document.createElement('button');
+          option.type = 'button';
+          option.textContent = source.name;
+          const meta = document.createElement('small');
+          meta.textContent = source.origin;
+          option.append(meta);
+          option.setAttribute('aria-current', String(source.id === activeSource.id));
+          option.onclick = () => {
+            closeSwitcher();
+            if (source.id !== activeSource.id) openSource(source);
+          };
+          list.append(option);
+        }
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.textContent = '＋ 添加来源';
+        add.onclick = () => byId('addSource').click();
+        list.append(add);
+        byId('switchSource').setAttribute('aria-expanded', 'true');
+        list.hidden = false;
+        list.firstElementChild.focus();
+      };
+      document.addEventListener('click', event => {
+        if (!event.target.closest('#switchSource, #sourceOptions')) closeSwitcher();
+      });
+      document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || byId('confirmation').open) return;
+        if (!byId('sourceOptions').hidden) {
+          closeSwitcher();
+          byId('switchSource').focus();
+        } else if (currentView === 'article') byId('closeMessage').click();
+      });
+      byId('home').onclick = () => { notice(''); showView('complete'); };
+      byId('inbox').onclick = byId('allMessages').onclick = () => {
+        notice('');
+        filterMessages(false);
+        showView('inbox');
+      };
+      byId('all').onclick = () => filterMessages(false);
+      byId('unread').onclick = () => filterMessages(true);
+      byId('refreshMessages').onclick = () => runRequest('refreshMessages', async () => {
+        notice('');
+        try { await synchronizeMessages(false); }
+        catch (error) { notice(connectFailure(error), 'error'); }
+      });
+
+      // Decorative contour lines are local geometry. No provider content enters the SVG.
+      for (let j = 0; j < 38; j++) {
+        const line = (d, opacity) => {
+          const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          path.setAttribute('d', d);
+          path.setAttribute('opacity', opacity);
+          byId('waves').append(path);
+        };
+        if (j < 34) line(`M224 ${120+j*2.5} Q300 ${128-j*.4} 363 ${84+j*2.3} T458 ${57+j*3.5} C509 ${75+j*3.7} 550 ${11+j*4.1} 630 ${20+j*3.65}`, .29-.13*j/33);
+        line(`M273 ${173+j*.6} C332 ${150+j*1.6} 369 ${103+j*2.9} 420 ${117+j*1.6} S519 ${68+j*3.1} 554 ${67+j*2.5} S611 ${89+j*1.6} 654 ${57+j*2.1}`, .62-j*.011);
       }
 
       function checkState(id) {
@@ -156,8 +376,7 @@
         const ready = checkState('provider-capability') === 'ready';
         byId('serviceSource').textContent = source ? `${source.name} · ${source.origin}` : '尚未配置';
         byId('servicePath').textContent = source?.network_path === 'core' ? '通过代理内核' : '直接连接';
-        byId('completeName').textContent = source?.name || '—';
-        byId('completeOrigin').textContent = source?.origin || '—';
+        if (!connected) byId('completeName').textContent = source?.name || '—';
         byId('continueAccount').hidden = !ready;
         const result = byId('serviceResult');
         result.replaceChildren();
@@ -248,17 +467,21 @@
         const intervalSeconds = sourceSyncInterval(activeSource);
         const tasks = await sdk('tasks.schedule', 'self', 'schedule_list', {}, 65536);
         let uncertain = false;
+        let failure;
         for (const {taskId, action} of sourceTasks(activeSource)) {
-          const existing = tasks.find(task => task.taskId === taskId);
-          if (intervalSeconds === 0) {
-            if (existing) await sdk('tasks.schedule', 'self', 'schedule_delete', {taskId}, 65536);
-          } else if (existing?.lastAttempt?.state === 'unconfirmed' && !confirmed.includes(action.split('.')[0])) {
-            uncertain = true;
-          } else if (existing?.lastAttempt?.state === 'unconfirmed' ||
-                     existing?.intervalSeconds !== intervalSeconds || existing.action !== action) {
-            await sdk('tasks.schedule', 'self', 'schedule_put', {taskId, action, intervalSeconds}, 65536);
-          }
+          try {
+            const existing = tasks.find(task => task.taskId === taskId);
+            if (intervalSeconds === 0) {
+              if (existing) await sdk('tasks.schedule', 'self', 'schedule_delete', {taskId}, 65536);
+            } else if (existing?.lastAttempt?.state === 'unconfirmed' && !confirmed.includes(action.split('.')[0])) {
+              uncertain = true;
+            } else if (existing?.lastAttempt?.state === 'unconfirmed' ||
+                       existing?.intervalSeconds !== intervalSeconds || existing.action !== action) {
+              await sdk('tasks.schedule', 'self', 'schedule_put', {taskId, action, intervalSeconds}, 65536);
+            }
+          } catch (error) { failure ||= error; }
         }
+        if (failure) throw failure;
         return uncertain;
       };
 
@@ -337,38 +560,39 @@
         await finishSources(pending, origins);
       }
 
-      async function selectSource(source) {
+      function selectSource(source) {
+        resetWorkspace();
         activeSource = source;
         providerCapabilities = null;
         availableSubscriptions = [];
         selectedSubscriptionId = null;
         messageItems = [];
+        fillSettings(source);
+      }
+
+      function fillSettings(source) {
         byId('sourceName').value = source.name;
         byId('providerOrigin').value = source.origin;
         setNetworkPath(source.network_path || 'direct');
+        lastInterval = sourceSyncInterval(source) || 900;
         setSyncInterval(sourceSyncInterval(source));
       }
 
       function renderSourceList() {
         const list = byId('sourceList');
         list.replaceChildren();
-        if (!sources.length) {
-          const empty = document.createElement('div');
-          empty.setAttribute('data-znet-callout', '');
-          const title = document.createElement('strong');
-          title.textContent = '尚未添加来源';
-          empty.append(title, document.createTextNode('添加 ZBoard 地址后再验证服务并授权设备。'));
-          list.append(empty);
-          return;
-        }
+        byId('sourcesTitle').hidden = !sources.length;
+        byId('welcome').hidden = !!sources.length;
+        byId('view-sources').classList.toggle('empty', !sources.length);
+        if (!sources.length) return;
         for (const source of sources) {
           const row = document.createElement('div');
-          row.setAttribute('data-znet-status', 'ready');
+          row.className = 'source-row';
           const mark = document.createElement('span');
-          mark.setAttribute('data-znet-status-mark', '');
+          mark.textContent = [...source.name][0];
           const content = document.createElement('div');
           const title = document.createElement('strong');
-          title.textContent = source.name;
+          title.textContent = source.name + (connected && activeSource?.id === source.id ? ' · 当前' : '');
           const meta = document.createElement('small');
           meta.textContent = `${source.origin} · ${source.network_path === 'core' ? '通过内核' : '直连'} · ${syncIntervalLabel(source)}`;
           const actions = document.createElement('div');
@@ -381,23 +605,14 @@
             if (requestInFlight) return;
             statusGeneration++;
             notice('');
-            selectSource(source);
+            if (activeSource?.id !== source.id || !connected) selectSource(source);
             showView('source');
           });
           const view = document.createElement('button');
           view.type = 'button';
           view.setAttribute('data-variant', 'ghost');
           view.textContent = '查看连接';
-          view.addEventListener('click', () => runRequest(null, async () => {
-            notice('正在读取连接状态…');
-            try {
-              selectSource(source);
-              await openActiveSource();
-              if (byId('notice').textContent === '正在读取连接状态…') notice('');
-            } catch (error) {
-              notice(`打开连接详情失败：${connectFailure(error)}`, 'error');
-            }
-          }));
+          view.addEventListener('click', () => openSource(source));
           const remove = document.createElement('button');
           remove.type = 'button';
           remove.setAttribute('data-variant', 'ghost');
@@ -405,7 +620,9 @@
           remove.textContent = '移除';
           remove.setAttribute('aria-label', `移除来源 ${source.name}`);
           remove.addEventListener('click', () => runRequest(null, () => removeSourceRecord(source)));
-          actions.append(open, view, remove);
+          actions.append(open, view);
+          if (connected && activeSource?.id === source.id) remove.textContent = '移除来源';
+          actions.append(remove);
           content.append(title, meta, actions);
           row.append(mark, content);
           list.append(row);
@@ -506,7 +723,7 @@
             showView('account');
             throw sessionError('device_key_missing','本机设备密钥已丢失或变更，请登录并重新登记设备。');
           }
-          if (!confirm('本机密钥已丢失或变更。是否以新设备重新登记并保留原订阅？旧设备可在服务端撤销。')) throw sessionConflict();
+          if (!await confirmChange('本机密钥已丢失或变更。是否以新设备重新登记并保留原订阅？旧设备可在服务端撤销。')) throw sessionConflict();
           identity = null;
         }
         if (!identity && !interactive) throw sessionConflict();
@@ -633,12 +850,22 @@
       }
 
       const sessionOwners = new WeakMap();
+      async function readSessionMetadata() {
+        try { return await sourceStateGet('session/metadata'); }
+        catch (error) {
+          // Legacy credentials still require the metadata. Without an authoritative
+          // vault record a read failure must not be mistaken for an expired session.
+          if (await secretGet(sourceSecretKey('session/current'))) return null;
+          throw error;
+        }
+      }
       async function requireLogin(io, error) {
         if (io?.snapshot !== undefined) {
           const invalid = JSON.stringify({invalid:true,device_id:io.identity.device_id,user_id:JSON.parse(io.snapshot || "null")?.user_id || io.metadata?.user_id});
           if (!await io.replace(io.snapshot, invalid)) throw sessionConflict();
           await znetPlugin.storage.delete(component, 'state', sourceKey('session/metadata'));
         }
+        connected = false;
         showView('account');
         notice(connectFailure(error), 'warning');
         throw error;
@@ -649,7 +876,7 @@
         const identity = await sourceStateGet('device/identity');
         if (!providerCapabilities) await loadCapabilities();
         if (!identity) return requireLogin(null, sessionError('reauthorization_required', '请先授权当前设备。'));
-        const io = sessionIO(source, identity, await sourceStateGet('session/metadata'));
+        const io = sessionIO(source, identity, await readSessionMetadata());
         try {
           const auth = await runSessionAsync(acquireSession(io, force));
           sessionOwners.set(auth, io);
@@ -688,12 +915,16 @@
         }
       }
 
-      async function saveSession(result, io, expected) {
-        const value = checkedSession(result, io.identity, Math.floor(Date.now()/1000), io.metadata?.user_id);
+      async function saveSession(value, io, expected) {
         if (!await io.replace(expected, JSON.stringify(value))) throw sessionConflict();
         await io.publish(sessionSummary(value)).catch(() => {}); // Repaired on the next access.
         await settleHostOperations(['session/access','session/renewal'].map(key => () => io.remove(key)));
-        try { await ensureScheduledSync(); return null; }
+      }
+
+      async function scheduleAfterLogin() {
+        try {
+          return await ensureScheduledSync() ? '上次后台任务未确认，需确认订阅后恢复' : null;
+        }
         catch (error) { return `后台同步尚未启用：${connectFailure(error)}`; }
       }
 
@@ -713,7 +944,6 @@
         } else {
           for (const item of items) {
             const label = document.createElement('label');
-            label.style.cssText = 'display:flex;align-items:center;gap:9px;padding:8px 0;border-bottom:1px solid var(--border);cursor:pointer';
             const input = document.createElement('input');
             input.type = 'radio'; input.name = 'connect-subscription'; input.value = item.subscription_id; input.checked = item.subscription_id === selectedSubscriptionId;
             input.style.width = 'auto'; input.style.height = 'auto';
@@ -813,7 +1043,7 @@
         const existingBinding = typeof raw === 'string' ? JSON.parse(raw) : raw;
         const appliedRevision = await sourceStateGet('subscription/applied_revision');
         const alreadyManaged = existingBinding?.remote_subscription_id === subscriptionId;
-        const knownRevision = !force && alreadyManaged &&
+        const knownRevision = !force && alreadyManaged && !existingBinding.writing &&
           appliedRevision?.remote_subscription_id === subscriptionId &&
           appliedRevision?.revision === existingBinding.revision
           ? appliedRevision.revision : null;
@@ -857,9 +1087,8 @@
           if (error.fullPull && !force) return pullSubscription(subscriptionId,subscriptionName,{force:true});
           throw error;
         }
-        byId('lastSync').textContent = new Date(now).toLocaleString();
+        byId('lastSync').textContent = shortDate(now);
         byId('completeName').textContent = completed.binding.name;
-        byId('completeOrigin').textContent = target.providerId;
         const usageError = alreadyManaged ? previousUsageError : await refreshSubscriptionUsage(subscriptionId,authorization,encode(completed.binding));
         return {...completed,usageError};
       }
@@ -916,62 +1145,166 @@
         return result;
       }
 
+      function setFirstPage(items, cursor) {
+        nextCursor = typeof cursor === 'string' && cursor ? cursor : null;
+        hasHistory = false;
+        renderMessages(items);
+      }
+
+      byId('moreMessages').onclick = () => runRequest('moreMessages', async () => {
+        if (!nextCursor) return;
+        notice('');
+        try {
+          const page = await exchange('messages.list', await accessAuthorization(), {cursor:nextCursor, limit:20});
+          const ids = new Set(messageItems.map(item => item.message_id));
+          const added = [];
+          for (const item of page.messages.slice(0, 20)) {
+            if (!item.message_id || ids.has(item.message_id)) continue;
+            ids.add(item.message_id);
+            added.push(item);
+          }
+          nextCursor = added.length && typeof page.next_cursor === 'string' && page.next_cursor !== nextCursor
+            ? page.next_cursor : null;
+          hasHistory = true;
+          renderMessages([...messageItems, ...added]);
+        } catch (error) { notice(connectFailure(error), 'error'); }
+      });
+
+      function filterMessages(unread) {
+        unreadOnly = unread;
+        renderMessages(messageItems);
+      }
+
       function renderMessages(items) {
         messageItems = items;
-        const list = byId('messageList');
-        list.replaceChildren();
-        if (!items.length) {
-          const empty = document.createElement('div');
-          empty.setAttribute('data-znet-callout', '');
-          const title = document.createElement('strong');
-          title.textContent = '暂无消息';
-          empty.append(title, document.createTextNode('服务当前没有向此账号投影消息。'));
-          list.append(empty);
-          return;
-        }
-        for (const item of items) {
-          const row = document.createElement('div');
-          row.setAttribute('data-znet-status', item.read_at == null ? 'action_required' : 'ready');
-          const mark = document.createElement('span');
-          mark.setAttribute('data-znet-status-mark', '');
-          const content = document.createElement('div');
-          content.className = 'connect-message-content';
-          const title = document.createElement('strong');
-          title.textContent = item.title || '未命名消息';
-          const meta = document.createElement('small');
-          meta.textContent = `${item.read_at == null ? '未读' : '已读'} · ${item.published_at ? new Date(item.published_at * 1000).toLocaleString() : '发布时间未知'}`;
-          const open = document.createElement('button');
-          open.type = 'button';
-          open.setAttribute('data-variant', 'ghost');
-          open.textContent = '查看';
-          open.addEventListener('click', () => runRequest(null, () => openMessage(item.message_id)));
-          content.append(title, meta, open);
-          row.append(mark, content);
-          list.append(row);
+        byId('moreMessages').hidden = !nextCursor;
+        const unread = items.filter(item => item.read_at == null);
+        byId('unreadCount').textContent = unread.length;
+        byId('unreadCount').hidden = !unread.length;
+        byId('unread').textContent = unread.length ? '未读 ' + unread.length : '未读';
+        byId('all').setAttribute('aria-pressed', String(!unreadOnly));
+        byId('unread').setAttribute('aria-pressed', String(unreadOnly));
+        for (const id of ['messageList', 'inboxList']) {
+          const list = byId(id);
+          const filtered = id === 'inboxList' && unreadOnly;
+          const visible = filtered ? unread : id === 'messageList' ? items.slice(0, 3) : items;
+          list.replaceChildren();
+          if (!visible.length) {
+            const empty = document.createElement('p');
+            empty.textContent = filtered ? '没有未读消息' : '暂无服务消息';
+            list.append(empty);
+          }
+          for (const item of visible) {
+            const row = document.createElement('button');
+            row.type = 'button';
+            row.className = 'message';
+            row.dataset.unread = String(item.read_at == null);
+            const title = document.createElement('span');
+            title.textContent = item.title || '未命名消息';
+            row.setAttribute('aria-label', (item.read_at == null ? '未读，' : '已读，') + title.textContent);
+            const date = document.createElement('small');
+            if (item.published_at) date.textContent = shortDate(item.published_at * 1000);
+            row.append(byId('speaker').content.cloneNode(true), title, date);
+            row.onclick = () => runRequest(null, () => openMessage(item.message_id));
+            list.append(row);
+          }
         }
       }
 
-      async function openMessage(messageId) {
+      function updateArticleControls() {
+        const index = articleSequence.indexOf(articleId);
+        byId('previous').disabled = index <= 0;
+        byId('next').disabled = index < 0 || index + 1 >= articleSequence.length;
+        byId('messageIndex').textContent = index < 0 ? '' : (index + 1) + ' / ' + articleSequence.length;
+      }
+
+      function stepArticle(offset) {
+        const next = articleSequence[articleSequence.indexOf(articleId) + offset];
+        if (next) return runRequest(null, () => openMessage(next));
+      }
+      byId('previous').onclick = () => stepArticle(-1);
+      byId('next').onclick = () => stepArticle(1);
+      byId('closeMessage').onclick = () => {
+        showView(articleReturn);
+        byId(articleReturn === 'inbox' ? 'all' : 'allMessages').focus({preventScroll:true});
+      };
+
+      // Provider text never becomes HTML, an active link or a remote resource.
+      function renderMessageBody(value) {
+        const body = byId('messageDetailBody');
+        const text = String(value ?? '').replace(/\r\n?/gu, '\n');
+        const fragment = document.createDocumentFragment();
+        let list = null;
+        let tokens = 0;
+        for (const line of text.split('\n')) {
+          if (!line.trim()) { list = null; continue; }
+          const item = /^\s*(?:(\d{1,9})[.)]|[-*+])\s+(.+)$/u.exec(line);
+          const heading = /^#{1,6}\s+(.+)$/u.exec(line);
+          const block = document.createElement(item ? 'li' : heading ? 'h3' : 'p');
+          if (item) {
+            const kind = item[1] ? 'ol' : 'ul';
+            if (list?.localName !== kind) {
+              list = document.createElement(kind);
+              if (item[1]) list.start = Number(item[1]);
+              fragment.append(list);
+            }
+            list.append(block);
+          } else {
+            list = null;
+            fragment.append(block);
+          }
+          const content = item?.[2] ?? heading?.[1] ?? line;
+          let start = 0;
+          for (const match of content.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*/gu)) {
+            const span = document.createElement(match[1] ? 'code' : 'strong');
+            span.textContent = match[1] ?? match[2];
+            block.append(content.slice(start, match.index), span);
+            start = match.index + match[0].length;
+            if (++tokens > 2048) break;
+          }
+          if (++tokens > 2048) { body.textContent = text; return; }
+          block.append(content.slice(start));
+        }
+        body.replaceChildren(fragment);
+      }
+
+      async function openMessage(messageId, restoring = false) {
         notice('');
         try {
           const authorization = await accessAuthorization();
           const message = await exchange('messages.get', authorization, {message_id: messageId});
+          if (!['complete', 'inbox', 'article'].includes(currentView)) return;
+          if (currentView !== 'article') {
+            articleReturn = currentView;
+            articleSequence = messageItems.filter(item => currentView !== 'inbox' || !unreadOnly || item.read_at == null)
+              .map(item => item.message_id);
+          }
+          articleId = messageId;
+          updateArticleControls();
           byId('messageDetailTitle').textContent = message.title || '消息';
-          byId('messageDetailBody').textContent = message.body || '';
+          renderMessageBody(message.body);
           byId('messageDetailMeta').textContent = message.published_at
             ? new Date(message.published_at * 1000).toLocaleString() : '';
-          if (!byId('messageDialog').open) byId('messageDialog').showModal();
+          showView('article', false);
+          byId('messageDetailBody').focus({preventScroll:true});
+          byId('messageDetailBody').scrollTop = 0;
+          byId('messageDialog').querySelector('.connect-message-dialog-header').scrollTop = 0;
+          rememberView(messageId);
           const summary = messageItems.find(item => item.message_id === messageId);
-          if (summary?.read_at == null) {
-            await exchange('messages.mark-read', await accessAuthorization(), {message_id: messageId});
-            await synchronizeMessages(false);
+          if (!restoring && summary?.read_at == null) {
+            const receipt = await exchange('messages.mark-read', await accessAuthorization(), {message_id: messageId});
+            if (summary) {
+              summary.read_at = receipt.read_at;
+              renderMessages(messageItems);
+            }
+            await synchronizeMessages(false, hasHistory);
           }
         } catch (error) {
           notice(error.message || '无法读取消息', 'error');
         }
       }
 
-      async function synchronizeMessages(notify = true) {
+      async function synchronizeMessages(notify = true, keepHistory = false) {
         const authorization = await accessAuthorization();
         const page = await exchange('messages.list', authorization, {cursor: null, limit: 20});
         const items = (page.messages || []).slice(0,20);
@@ -991,9 +1324,14 @@
           }
         }
         const at = Date.now();
-        await znetPlugin.storage.putJson(component,'cache',sourceKey('messages/page'),{checked_at:at,items});
+        await znetPlugin.storage.putJson(component,'cache',sourceKey('messages/page'),{checked_at:at,items,next_cursor:page.next_cursor ?? null});
         await sourceStatePut('messages/summary',messageIndex(items,at));
-        renderMessages(items);
+        // Older pages exist only in this view. The scheduler and notifications
+        // always compare the newest page, independent of reading history.
+        if (keepHistory) {
+          const ids = new Set(items.map(item => item.message_id));
+          renderMessages([...items, ...messageItems.filter(item => !ids.has(item.message_id))]);
+        } else setFirstPage(items, page.next_cursor);
         if (notificationFailed) {
           try {
             await znetPlugin.logs?.write?.(component, 'warn', 'Connect 消息已同步，通知未送达',
@@ -1015,9 +1353,8 @@
             providerErrorCode = error?.connectCode || error?.code || 'provider_unavailable';
           }
         }
-        const metadata = configured ? await sourceStateGet('session/metadata') : null;
         const stored = configured ? await secretGet(sourceSecretKey('session/current')) : null;
-        const record = stored ? JSON.parse(stored) : metadata;
+        const record = stored ? JSON.parse(stored) : configured ? await sourceStateGet('session/metadata') : null;
         const identity = configured ? await sourceStateGet('device/identity') : null;
         const now = Math.floor(Date.now()/1000);
         const session = record?.device_id === identity?.device_id && (canRecover(record,now) ||
@@ -1065,7 +1402,7 @@
           await loadCapabilities();
           const identity = await deviceIdentity(true);
           const binding = await sourceStateGet('subscription/binding');
-          const io = sessionIO(activeSource, identity, await sourceStateGet('session/metadata'));
+          const io = sessionIO(activeSource, identity, await readSessionMetadata());
           const expected = await io.read('session/current');
           let previous = expected ? JSON.parse(expected) : null;
           if (!previous && io.metadata && io.metadata.device_id === identity.device_id) {
@@ -1095,16 +1432,19 @@
               if (error.connectCode || error.code === 'permission_denied') throw error;
               result = await sendExchange(sealed);
             }
+            result = checkedSession(result, identity, Math.floor(Date.now()/1000), accountId);
           } catch (error) {
+            result = null;
             const definitive = !dispatched || error.authenticated;
-            const restore = definitive ? (expected || JSON.stringify(previous || {invalid:true}))
-              : JSON.stringify(token ? recovery : {invalid:true,device_id:identity.device_id});
+            const restore = definitive || !token
+              ? (expected || JSON.stringify(previous || {invalid:true,device_id:identity.device_id}))
+              : JSON.stringify(recovery);
             if (!await io.replace(reservation,restore)) throw sessionConflict();
             // Older hosts could generate a new key under an old device ID.
             // Only the signed same-account password response permits a fresh ID.
             if (!reRegistered && token && accountId && error.authenticated &&
                 error.connectCode === 'reauthorization_required' &&
-                confirm('服务端登记的设备密钥与本机不一致。是否以新设备重新登记并保留原订阅？')) {
+                await confirmChange('服务端登记的设备密钥与本机不一致。是否以新设备重新登记并保留原订阅？')) {
               const key = sourceKey('device/identity');
               const encode = value => utf8Base64(JSON.stringify(value));
               const fresh = {...identity,device_id:'device-'+bytesToHex(randomBytes(16))};
@@ -1118,9 +1458,8 @@
             // The password and its sealed request never leave this invocation.
             await runSessionAsync(acquireSession(io));
           }
-          let syncWarning = null;
-          if (result) syncWarning = await saveSession(result,io,reservation);
-          else await ensureScheduledSync();
+          if (result) await saveSession(result,io,reservation);
+          const syncWarning = await scheduleAfterLogin();
           let subscriptionWarning = null;
           try { await atStage('读取订阅清单', listSubscriptions); }
           catch (error) {
@@ -1182,12 +1521,12 @@
           const consequence = sharedSubscription
             ? '该托管订阅仍由同地址的其他来源使用，不会删除订阅。'
             : '对应的客户端托管订阅及其关联配置也会一并移除。';
-          if (!confirm(`确定移除来源“${source.name}”吗？${consequence}`)) return;
-          await selectSource(source);
+          if (!await confirmChange(`确定移除来源“${source.name}”吗？${consequence}`)) return;
+          selectSource(source);
+          showView('sources');
           await clearActiveSourceRuntime(!sharedSubscription);
           await saveSources(sources.filter(item => item.id !== source.id));
           activeSource = null;
-          renderSourceList();
           showView('sources');
           notice(sharedSubscription
             ? '来源和设备授权已移除；共享的托管订阅由其他来源保留。'
@@ -1197,24 +1536,26 @@
         }
       }
 
-      async function openActiveSource() {
+      async function openActiveSource({restoring = false} = {}) {
         const value = await refreshStatus();
         if (value?.phase === 'ready') {
           const binding = await sourceStateGet('subscription/binding');
-          const messageSummary = await znetPlugin.storage.getJson(component,'cache',sourceKey('messages/page'));
+          const messageSummary = await znetPlugin.storage.getJson(component,'cache',sourceKey('messages/page')).catch(() => null);
+          const messages = Array.isArray(messageSummary?.items)
+            ? messageSummary.items.filter(item => typeof item?.message_id === 'string' && typeof item.title === 'string') : [];
           byId('completeName').textContent = binding?.name || activeSource.name;
-          byId('completeOrigin').textContent = activeSource.origin;
           byId('completeSyncInterval').textContent = syncIntervalLabel(activeSource);
-          byId('lastSync').textContent = value.last_sync ? new Date(value.last_sync).toLocaleString() : '暂无记录';
-          renderMessages(messageSummary?.items || []);
-          const uncertain = await ensureScheduledSync().catch(error => notice(error.message || '无法启用后台同步', 'error'));
-          if (uncertain) notice('上次后台操作未确认，请点击“立即同步”核对订阅并恢复自动同步。', 'warning');
-          showView('complete');
-          await refreshAccountProfile();
+          byId('lastSync').textContent = value.last_sync ? shortDate(value.last_sync) : '暂无记录';
+          setFirstPage(messages, typeof messageSummary?.next_cursor === 'string' ? messageSummary.next_cursor : null);
+          if (!restoring) {
+            const uncertain = await ensureScheduledSync().catch(error => notice(error.message || '无法启用后台同步', 'error'));
+            if (uncertain) notice('上次后台操作未确认，请点击“立即同步”核对订阅并恢复自动同步。', 'warning');
+          }
+          await showOverview();
           if (currentView === 'account') return value;
           const usageCheck = value.checks.find(check => check.id === 'subscription-usage');
           if (usageCheck?.state === 'action_required') notice(usageCheck.detail, 'warning');
-          await removePendingSubscription().catch(error => notice(`旧订阅移除失败：${connectFailure(error)}`, 'warning'));
+          if (!restoring) await removePendingSubscription().catch(error => notice(`旧订阅移除失败：${connectFailure(error)}`, 'warning'));
           return value;
         }
         if (value?.phase === 'needs-authorization' && await sourceStateGet('subscription/binding')) {
@@ -1234,15 +1575,25 @@
         return value;
       }
 
+      // The SDK uses the active source for every step of a transaction.
+      document.addEventListener('click', event => {
+        if ((requestInFlight || initializing) && !event.target.closest('#confirmation')) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      }, true);
+
       async function runRequest(buttonId, task) {
         if (requestInFlight) return;
         requestInFlight = true;
+        byId('workspaceMain').setAttribute('aria-busy','true');
         activeAction = buttonId;
         const button = buttonId ? byId(buttonId) : null;
         if (button) { button.disabled = true; button.setAttribute('aria-busy', 'true'); }
         try { return await task(); }
         finally {
           requestInFlight = false;
+          byId('workspaceMain').removeAttribute('aria-busy');
           activeAction = null;
           if (button) { button.disabled = false; button.removeAttribute('aria-busy'); }
         }
@@ -1274,7 +1625,7 @@
           }
           if (activeSource && activeSource.origin !== origin.origin) {
             const binding = await sourceStateGet('subscription/binding');
-            const session = await sourceStateGet('session/metadata');
+            const session = await secretGet(sourceSecretKey('session/current')) || await sourceStateGet('session/metadata');
             const trust = await secretGet(sourceSecretKey('trust/provider'));
             if (binding || session || trust) {
               throw new Error('来源已有服务信任或设备授权。请先移除旧来源，再添加新地址，避免遗留托管订阅和密钥。');
@@ -1292,14 +1643,17 @@
           const next = activeSource
             ? sources.map(item => item.id === activeSource.id ? source : item)
             : [...sources, source];
-          const hasSession = editingExisting && Boolean(await sourceStateGet('session/metadata'));
+          const reconcileTasks = editingExisting && (syncIntervalSeconds === 0 ||
+            await secretGet(sourceSecretKey('session/current')) || await sourceStateGet('session/metadata'));
           await saveSources(next, {resumeId: editingExisting ? undefined : source.id});
           activeSource = source;
+          byId('completeSyncInterval').textContent = syncIntervalLabel(source);
           let scheduleError = null;
-          if (hasSession) {
-            await ensureScheduledSync().catch(error => { scheduleError = error; });
+          if (reconcileTasks) {
+            try {
+              if (await ensureScheduledSync()) scheduleError = new Error('上次后台任务未确认，请点击“立即同步”恢复自动同步。');
+            } catch (error) { scheduleError = error; }
           }
-          renderSourceList();
           latest = latest || {checks: []};
           latest.source = source;
           if (editingExisting) {
@@ -1317,13 +1671,19 @@
       }));
 
       byId('editSource').addEventListener('click', () => { notice(''); showView('source'); });
-      byId('refresh').addEventListener('click', () => runRequest('refresh', async () => { notice(''); await refreshStatus(); }));
+      byId('refresh').addEventListener('click', () => runRequest('refresh', async () => {
+        notice('');
+        try { await openActiveSource(); }
+        catch (error) { notice(connectFailure(error), 'error'); }
+      }));
       byId('continueAccount').addEventListener('click', () => showView('account'));
-      byId('backServiceSources').addEventListener('click', () => { renderSourceList(); showView('sources'); });
+      byId('backServiceSources').addEventListener('click', () => { notice(''); showView('sources'); });
       byId('backService').addEventListener('click', () => showView('service'));
       byId('backAccount').addEventListener('click', () => runRequest('backAccount', async () => {
         const binding = await sourceStateGet('subscription/binding');
-        showView(binding?.remote_subscription_id ? 'complete' : 'account');
+        if (binding?.remote_subscription_id && connected) showView('complete');
+        else if (binding?.remote_subscription_id) await openActiveSource({restoring:true});
+        else showView('account');
       }));
       byId('changeSubscription').addEventListener('click', () => runRequest('changeSubscription', async () => {
         notice('');
@@ -1337,11 +1697,11 @@
         try { await atStage('读取订阅清单', listSubscriptions); }
         catch (error) { notice(connectFailure(error), 'error'); }
       }));
-      byId('manageSource').addEventListener('click', () => showView('source'));
-      byId('backSources').addEventListener('click', () => { renderSourceList(); showView('sources'); });
-      byId('backCompleteSources').addEventListener('click', () => { renderSourceList(); showView('sources'); });
-      byId('addSource').addEventListener('click', () => {
-        if (requestInFlight) return;
+      byId('manageSource').addEventListener('click', () => { notice(''); showView('source'); });
+      byId('backSources').addEventListener('click', () => { notice(''); showView('sources'); });
+      byId('backCompleteSources').addEventListener('click', () => { notice(''); showView('sources'); });
+      function startAddingSource() {
+        resetWorkspace();
         activeSource = null;
         providerCapabilities = null;
         byId('sourceName').value = '我的 ZBoard';
@@ -1350,7 +1710,8 @@
         setSyncInterval(900);
         notice('');
         showView('source');
-      });
+      }
+      byId('addSource').addEventListener('click', startAddingSource);
       byId('reauthorize').addEventListener('click', () => {
         if (!requestInFlight) { notice('重新授权后请确认订阅。现有配置会保留。'); showView('account'); }
       });
@@ -1361,6 +1722,7 @@
           if (!binding?.remote_subscription_id) throw new Error('当前没有已关联的订阅。');
           await loadCapabilities();
           const result = await pullSubscription(binding.remote_subscription_id, binding.name, {force: true});
+          await displayUsage();
           const warnings = [];
           const confirmTasks = async tasks => {
             try { await ensureScheduledSync(tasks); }
@@ -1382,16 +1744,6 @@
           notice(connectFailure(error), 'error');
         }
       }));
-      byId('removeSource').addEventListener('click', () => runRequest('removeSource', async () => {
-        if (!activeSource) return;
-        await removeSourceRecord(activeSource);
-      }));
-
-      byId('closeMessage').addEventListener('click', () => byId('messageDialog').close());
-      byId('messageDialog').addEventListener('click', event => {
-        if (event.target === byId('messageDialog')) byId('messageDialog').close();
-      });
-
       for (const option of document.querySelectorAll('[data-sync-interval]')) {
         option.addEventListener('click', () => setSyncInterval(Number(option.dataset.syncInterval)));
         option.addEventListener('keydown', event => {
@@ -1477,29 +1829,39 @@
             ? `订阅已关联，但流量信息暂未更新：${result.usageError}`
             : syncWarning ? `订阅已关联，但后台同步仍需确认：${syncWarning}`
             : '订阅已交给客户端托管。', syncWarning || result.usageError || result.removalError ? 'warning' : 'success');
-          showView('complete');
-          await refreshAccountProfile();
+          await showOverview();
         } catch (error) {
           notice(connectFailure(error), 'error');
         }
       }));
 
       for (const button of document.querySelectorAll('[data-open-diagnostics]')) {
-        button.addEventListener('click', () => { diagnosticsReturnView = currentView; notice(''); showView('diagnostics'); });
+        button.addEventListener('click', () => { if (currentView !== 'diagnostics') diagnosticsReturnView = currentView; notice(''); showView('diagnostics'); });
       }
       byId('closeDiagnostics').addEventListener('click', () => showView(diagnosticsReturnView));
       byId('diagnose').addEventListener('click', () => runRequest('diagnose', async () => {
         try {
           const value = await invoke('diagnostics.run');
           byId('diagnostics').textContent = JSON.stringify(value, null, 2);
+          byId('checks').replaceChildren(...value.checks.map(check => {
+            const row = document.createElement('div');
+            row.dataset.state = check.state;
+            const title = document.createElement('strong');
+            title.textContent = check.label + ' · ' + ({ready:'正常', blocked:'不可用', waiting:'待确认', action_required:'需处理'}[check.state] || '未知');
+            const detail = document.createElement('small');
+            detail.textContent = check.detail;
+            row.append(title, detail);
+            return row;
+          }));
           render(value);
         } catch (error) {
           notice(error.message || '诊断失败', 'error');
         }
       }));
       byId('resetLocal').addEventListener('click', () => runRequest('resetLocal', async () => {
-        if (!confirm('确定清除本机的 Connect 信任、设备密钥和会话凭据吗？已生成的客户端订阅不会自动删除。')) return;
+        if (!await confirmChange('确定清除本机的 Connect 信任、设备密钥和会话凭据吗？已生成的客户端订阅不会自动删除。')) return;
         await clearActiveSourceRuntime(false);
+        resetWorkspace();
         providerCapabilities = null; availableSubscriptions = []; selectedSubscriptionId = null;
         notice('本机 Connect 关联已清除，可重新验证服务并授权设备。', 'success');
         showView('source');
@@ -1562,19 +1924,44 @@
             }
           } catch { notice('部分旧消息暂未迁移，可在下次同步时刷新。','warning'); }
         }
-        renderSourceList();
-        showView('sources');
-        byId('addSource').disabled = false;
+        showView('sources', false);
         const resumed = resumeId && sources.find(source => source.id === resumeId);
         if (resumed) {
-          await selectSource(resumed);
+          selectSource(resumed);
           showView('service');
           await runRequest('refresh', refreshStatus);
+        } else if (initialNavigation?.resumed) {
+          const {route, reference} = initialNavigation;
+          if (route === 'sources') { rememberView(); return; }
+          if (route === 'add') { startAddingSource(); return; }
+          const source = sources.find(item => ['overview.', 'edit.', 'inbox.', 'subscriptions.', 'authorization.', 'service.'].some(prefix => route === prefix + item.id));
+          if (!source) { rememberView(); return; }
+          await runRequest(null, async () => {
+            selectSource(source);
+            if (route.startsWith('edit.')) { showView('source'); return; }
+            if (route.startsWith('service.') || route.startsWith('authorization.')) {
+              showView('service', false);
+              const status = await refreshStatus();
+              showView(route.startsWith('authorization.') && status && status.phase !== 'blocked' ? 'account' : 'service');
+              return;
+            }
+            await openActiveSource({restoring: true});
+            if (currentView === 'complete' && route.startsWith('subscriptions.')) {
+              showView('subscriptions');
+              await atStage('读取订阅清单', listSubscriptions);
+              return;
+            }
+            if (currentView === 'complete' && route.startsWith('inbox.')) showView('inbox');
+            if (['complete','inbox'].includes(currentView) && reference &&
+                (currentView === 'inbox' || messageItems.some(item => item.message_id === reference))) {
+              await openMessage(reference, true);
+            }
+          }).catch(error => notice(error.message || '无法恢复来源', 'error'));
         } else if (initialNavigation?.route?.startsWith('messages.') && initialNavigation.reference) {
           const sourceId = initialNavigation.route.slice('messages.'.length);
           const source = sources.find(item => item.id === sourceId);
           if (source) {
-            await selectSource(source);
+            selectSource(source);
             await openActiveSource();
             if (currentView !== 'complete') return;
             await synchronizeMessages(false).catch(error => notice(error.message || '无法刷新消息', 'error'));
@@ -1583,16 +1970,29 @@
         } else if (initialNavigation?.route?.startsWith('authorization.')) {
           const source = sources.find(item => item.id === initialNavigation.route.slice('authorization.'.length));
           if (source) {
-            await selectSource(source);
-            await refreshStatus();
-            showView('account');
+            selectSource(source);
+            // A delayed notification may refer to an already repaired session.
+            const status = await openActiveSource();
+            if (status?.phase === 'needs-authorization') showView('account');
           }
         } else if (initialNavigation?.route?.startsWith('overview.')) {
           const source = sources.find(item => item.id === initialNavigation.route.slice('overview.'.length));
           if (source) {
-            await selectSource(source);
+            selectSource(source);
             await openActiveSource();
           }
+        } else if (sources.length && !initialNavigation?.route && byId('notice').hidden) {
+          const preferred = await znetPlugin.storage.getJson(component, 'cache', preferredSource).catch(() => null);
+          const source = sources.length === 1 ? sources[0] : sources.find(item => item.id === preferred);
+          if (source && await stateGet('source/' + source.id + '/subscription/binding').catch(() => null)) {
+            await openSource(source);
+          }
         }
-      })();
+      })().catch(error => {
+        showView('sources');
+        notice(connectFailure(error), 'error');
+      }).finally(() => {
+        initializing = false;
+        byId('addSource').disabled = false;
+      });
     })();

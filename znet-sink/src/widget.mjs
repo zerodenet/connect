@@ -103,26 +103,28 @@ export function buildOverviewWidget({sources, parseStored, sourceStateKey, nowUn
     active.find((item) => item.binding?.remote_subscription_id && validUsage(item.usage)) ??
     active.find((item) => item.binding?.remote_subscription_id) ??
     active[0] ??
+    enriched.find(item => item.binding?.remote_subscription_id) ??
     enriched[0];
 
   const hasSession = active.includes(primary);
   if (!hasSession || !primary.binding?.remote_subscription_id) {
+    const verify = !hasSession && Boolean(primary.binding?.remote_subscription_id);
     return {
       title: 'Connect 订阅',
       subtitle: primary.source.name || primary.source.origin,
-      statusLabel: hasSession ? '待选订阅' : '待授权',
+      statusLabel: hasSession ? '待选订阅' : verify ? '待核验' : '待授权',
       statusTone: 'warning',
       metrics: [
         {label: '已配来源', value: `${list.length} 个`},
         {label: '未读消息', value: `${totalUnread} 条`, tone: totalUnread > 0 ? 'warning' : 'neutral'},
       ],
       rows: [
-        {label: '当前阶段', value: hasSession ? '设备已授权，请选择托管订阅' : '请验证服务身份并完成授权'},
+        {label: '当前阶段', value: hasSession ? '设备已授权，请选择托管订阅' : verify ? '请打开连接核验设备授权' : '请验证服务身份并完成授权'},
       ],
       action: {
-        label: hasSession ? '选择订阅' : '前往授权',
+        label: hasSession ? '选择订阅' : verify ? '查看连接' : '前往授权',
         pageId: 'manage',
-        route: hasSession ? `overview.${primary.source.id}` : `authorization.${primary.source.id}`,
+        route: hasSession || verify ? `overview.${primary.source.id}` : `authorization.${primary.source.id}`,
       },
     };
   }

@@ -63,11 +63,11 @@ test('diagnosis reports ready only after successful metadata synchronization', a
   }
 });
 
-test('management page follows the host settings standard and exposes a progressive workflow', () => {
-  for (const marker of ['添加来源', '保存并检查', '确认服务', '授权此设备', '选择订阅', '立即同步', '服务消息', '移除来源', '技术诊断']) {
+test('management page uses the host workspace and exposes a progressive workflow', () => {
+  for (const marker of ['添加来源', '保存并检查', '确认服务', '授权设备', '选择订阅', '立即同步', '服务消息', '账号与来源', '技术诊断']) {
     assert.ok(html.includes(marker), `missing ${marker}`);
   }
-  for (const marker of ['data-znet-layout="settings"', 'data-znet-panel', 'view-source', 'view-service', 'view-account']) {
+  for (const marker of ['data-znet-layout="workspace"', 'data-znet-panel', 'view-source', 'view-service', 'view-account']) {
     assert.ok(html.includes(marker), `missing host UI marker ${marker}`);
   }
   assert.equal(html.includes('data-znet-settings-nav'), false);
@@ -112,6 +112,10 @@ test('management page follows the host settings standard and exposes a progressi
   assert.ok(html.includes('id="messageDialog"'));
   assert.ok(html.includes('id="syncIntervals"'));
   assert.ok(script.includes('removeSourceRecord(source)'));
+  assert.ok(script.includes('移除来源'));
+  assert.ok(script.includes('授权此设备'));
+  assert.ok(html.includes('id="confirmation"'));
+  assert.equal(/\bconfirm\(/u.test(script), false);
   assert.ok(style.includes('var(--card)'));
   assert.equal(/#[0-9a-f]{3,8}\b/i.test(style), false);
 });
@@ -136,7 +140,7 @@ test('unchanged manual content check records sync success only for the applied r
       base64Url:()=> 'owner',randomBytes:()=>null,
       accessAuthorization: async () => ({type:'device'}),
       sourceStatePut: async (key, value) => {assert.equal(key, 'subscription/last_sync');assert.ok(value > 0);},
-      byId: () => ({}),
+      byId: () => ({}), shortDate: String,
       sourceStateGet: async key => key.endsWith('binding')
         ? {remote_subscription_id:'1', revision:'rev-2'}
         : {remote_subscription_id:'1', revision:'rev-2'},

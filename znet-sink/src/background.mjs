@@ -1,7 +1,7 @@
 import {commitProjection, messageIndex, recoveryTicket, acquireSession, runSessionSync, httpFailure, needsLogin, sessionConflict} from './session.mjs';
 
 export function scheduledSync(sourceId, kind, context) {
-  const {sources, state, invocation, sourceStateKey, parseStoredValue, envelope, base64, utf8, unbase64, decodeUtf8, hostSdkCall} = context;
+  const {sources, state, invocation, sourceStateKey, parseStoredValue, parseStored, envelope, base64, utf8, unbase64, decodeUtf8, hostSdkCall} = context;
   // A host-owned scheduled invocation runs without a page and uses only the
   // same declared, authorized SDK bridge as the interactive component.
     const updates = {};
@@ -80,6 +80,8 @@ export function scheduledSync(sourceId, kind, context) {
     };
     const source = sources.find((candidate) => candidate.id === sourceId);
     if (!source) return envelope({ok: true, skipped: true, reason: 'source_removed'});
+    // A stale queued task or failed schedule_delete must respect manual mode.
+    if (source.sync_interval_seconds === 0) return envelope({ok:true, skipped:true, reason:'manual_sync'});
     const sourceKey = (suffix) => sourceStateKey(source, suffix);
     const parseState = (suffix) => {
       const key = sourceKey(suffix);
@@ -105,7 +107,7 @@ export function scheduledSync(sourceId, kind, context) {
     const secretDelete = (key) => sdk('secrets.persistent.write', 'self', 'persistent_secret_delete', {key});
     const digest = (bytes) => unbase64(sdk('crypto.device.use', 'self', 'crypto_digest', {dataBase64: base64(bytes)}).digestBase64);
     const identity = parseState('device/identity');
-    const metadata = parseState('session/metadata');
+    const metadata = parseStored(sourceKey('session/metadata'));
     const binding = parseState('subscription/binding');
     const compareBinding = (expected,batch) => sdk('plugin.storage.write','self','storage_compare_exchange',{
       key:sourceKey('subscription/binding'), expected,
@@ -331,15 +333,20 @@ export function scheduledSync(sourceId, kind, context) {
         // and messages must keep running even if content cannot be projected.
         const intervalSeconds = source.sync_interval_seconds ?? 900;
         if (intervalSeconds > 0 && calls <= 28) {
-          const tasks = sdk('tasks.schedule', 'self', 'schedule_list', {}, 65536);
+          let tasks;
+          try { tasks = sdk('tasks.schedule', 'self', 'schedule_list', {}, 65536); }
+          catch { log('warn','Connect 后台任务列表暂不可用'); return; }
+          let failed = false;
           for (const name of ['usage', 'messages']) {
             const taskId = `connect-${name}-${source.id}`;
-            if (!tasks.some(task => task.taskId === taskId)) {
+            if (tasks.some(task => task.taskId === taskId)) continue;
+            try {
               sdk('tasks.schedule', 'self', 'schedule_put', {
                 taskId, action: `${name}.${source.id}`, intervalSeconds,
               }, 65536);
-            }
+            } catch { failed = true; }
           }
+          if (failed) log('warn','Connect 后台辅助任务未全部恢复');
         }
       };
       if (kind === 'usage') {
@@ -352,7 +359,8 @@ export function scheduledSync(sourceId, kind, context) {
         }, updates);
       }
       if (kind === 'subscription') {
-        const knownRevision = appliedRevision?.remote_subscription_id === binding.remote_subscription_id &&
+        if (binding.writing?.until > nowUnixMs) throw sessionConflict();
+        const knownRevision = !binding.writing && appliedRevision?.remote_subscription_id === binding.remote_subscription_id &&
           appliedRevision?.revision === binding.revision
           ? appliedRevision.revision : null;
         let projected;
@@ -403,7 +411,7 @@ export function scheduledSync(sourceId, kind, context) {
       const unread = items.filter((message) => message.read_at == null);
       const fresh = unread.filter((message) => !priorUnread.includes(message.message_id));
       sdk('plugin.storage.write','self','storage_put',{
-        area:'cache', key:sourceKey('messages/page'), value:encode({items,checked_at:nowUnixMs}),
+        area:'cache', key:sourceKey('messages/page'), value:encode({items,checked_at:nowUnixMs,next_cursor:page.next_cursor ?? null}),
       });
       cleanup();
       if (fresh.length) notify({

@@ -6,44 +6,54 @@
   <title>Connect 管理</title>
 </head>
 <body>
-  <main data-znet-layout="settings">
-    <section data-znet-settings-content>
-      <header data-znet-page-header>
-        <h1 id="pageTitle">连接订阅来源</h1>
-        <p id="pageDescription">第 1 步，共 3 步 · 添加一个兼容的服务地址。</p>
-      </header>
+  <main data-znet-layout="workspace">
+    <aside data-znet-workspace-nav aria-label="Connect">
+      <button id="switchSource" type="button" title="切换来源" aria-expanded="false" aria-controls="sourceOptions" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18a4.5 4.5 0 0 1-1.3-8.8A7.2 7.2 0 0 1 18.5 11 3.5 3.5 0 1 1 18 18Z"/></svg><span id="currentSource"></span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/></svg></button>
+      <nav id="sections" hidden>
+        <button id="home" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z"/></svg><span>我的订阅</span></button>
+        <button id="inbox" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12 6 4h12l3 8v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm0 0h5l2 3h4l2-3h5"/></svg><span>服务消息</span><b id="unreadCount" hidden></b></button>
+        <button id="backCompleteSources" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.8 7.5a3.8 3.8 0 1 1-7.6 0 3.8 3.8 0 1 1 7.6 0ZM4.5 20v-1a5 5 0 0 1 5-5h5a5 5 0 0 1 5 5v1"/></svg><span>账号与来源</span></button>
+        <button id="manageSource" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h4m5 0h9M3 18h9m5 0h4M12 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z"/></svg><span>同步设置</span></button>
+      </nav>
+      <ol id="steps" hidden><li>确认服务</li><li>授权设备</li><li>选择订阅</li></ol>
+      <button type="button" data-open-diagnostics aria-label="连接诊断"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13h4l3-9 4 16 3-9h4"/></svg><span>连接诊断</span></button>
+    </aside>
+    <div id="sourceOptions" hidden></div>
+    <section data-znet-workspace-main id="workspaceMain">
       <div id="notice" class="connect-notice" data-znet-notice hidden role="status" aria-live="polite"></div>
-
-      <section id="view-sources" data-znet-view>
-        <div data-znet-panel>
-          <div data-znet-panel-header>
-            <h2>订阅来源</h2>
-            <p>每个来源独立保存服务信任、设备授权、订阅关联和消息游标。</p>
+      <header id="setupHeader" hidden>
+        <h1 id="pageTitle"></h1>
+        <p id="pageDescription"></p>
+      </header>
+      <section id="view-sources" data-znet-view hidden>
+        <div class="bar">
+          <h1 id="sourcesTitle">账号与来源</h1>
+          <div id="welcome" hidden>
+            <div class="link-art"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18a4.5 4.5 0 0 1-1.3-8.8A7.2 7.2 0 0 1 18.5 11 3.5 3.5 0 1 1 18 18Z"/></svg><i></i><svg width="44" height="44" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="11" fill="var(--brand)"/><path d="M23 17l-6 6m2-12 1.8-1.8a7.1 7.1 0 0 1 10 10L27 23m-14-6-3.8 3.8a7.1 7.1 0 0 0 10 10L21 29" stroke="white" stroke-width="3" stroke-linecap="round" fill="none"/><path d="m13 17 3.2-3.2M27 23l-3.2 3.2" stroke="rgb(170 185 255)" stroke-width="3" stroke-linecap="round"/></svg><i></i><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v13H3zm9 13v3m-5 0h10"/></svg></div>
+            <h1>连接你的订阅服务</h1>
+            <p>添加服务地址后，就可以在这里更新订阅、查看剩余流量和阅读服务消息。</p>
           </div>
-          <div id="sourceList" data-znet-status-list></div>
-          <div data-znet-actions>
-            <button type="button" data-variant="ghost" data-open-diagnostics>诊断</button>
-            <button id="addSource" type="button" data-variant="primary">添加来源</button>
+          <button id="addSource" type="button" disabled data-variant="primary"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg> 添加来源</button>
+        </div>
+        <div id="identity" hidden>
+          <div class="bar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.8 7.5a3.8 3.8 0 1 1-7.6 0 3.8 3.8 0 1 1 7.6 0ZM4.5 20v-1a5 5 0 0 1 5-5h5a5 5 0 0 1 5 5v1"/></svg><div class="grow"><strong>登录账号</strong><small id="completeAccount">—</small></div>
+            <button id="reauthorize" type="button" data-variant="outline">重新授权</button>
           </div>
         </div>
+        <div id="sourceList"></div>
       </section>
 
       <section id="view-source" data-znet-view hidden>
         <div data-znet-panel>
-          <div data-znet-panel-header>
-            <h2>服务来源</h2>
-            <p>这些设置只保存在本机。保存后再检查服务是否支持 Connect。</p>
-          </div>
           <div data-znet-fields>
-            <label data-znet-field>
-              <span>名称</span>
-              <input id="sourceName" maxlength="80" placeholder="我的 ZBoard">
-              <small>用于在客户端中区分不同来源。</small>
-            </label>
             <label data-znet-field>
               <span>服务地址</span>
               <input id="providerOrigin" type="url" inputmode="url" placeholder="https://panel.example.com">
               <small>填写 HTTPS 主机和可选端口，不包含路径。</small>
+            </label>
+            <label data-znet-field>
+              <span>来源名称</span>
+              <input id="sourceName" maxlength="80" placeholder="我的 ZBoard">
             </label>
             <div data-znet-field>
               <span id="networkPathLabel">连接方式</span>
@@ -61,21 +71,22 @@
               </div>
             </div>
             <div data-znet-field>
-              <span id="syncIntervalLabel">自动同步</span>
+              <div class="bar">
+                <strong id="syncIntervalLabel">自动同步</strong>
+                <button type="button" id="autoSync" role="switch" aria-checked="true" aria-labelledby="syncIntervalLabel" aria-controls="syncIntervals"></button>
+              </div>
               <div id="syncIntervals" class="connect-sync-options" role="radiogroup" aria-labelledby="syncIntervalLabel">
-                <button type="button" role="radio" data-sync-interval="0" aria-checked="false">手动</button>
                 <button type="button" role="radio" data-sync-interval="900" aria-checked="true">15 分钟</button>
                 <button type="button" role="radio" data-sync-interval="1800" aria-checked="false">30 分钟</button>
                 <button type="button" role="radio" data-sync-interval="3600" aria-checked="false">1 小时</button>
                 <button type="button" role="radio" data-sync-interval="21600" aria-checked="false">6 小时</button>
                 <button type="button" role="radio" data-sync-interval="86400" aria-checked="false">24 小时</button>
               </div>
-              <small>客户端运行时按此间隔检查订阅与新消息；手动模式不会在后台发送消息通知。</small>
+              <small>开启后，客户端会按所选间隔同步订阅、用量和消息。</small>
             </div>
           </div>
           <div data-znet-actions>
             <button id="backSources" type="button" data-variant="ghost">返回来源列表</button>
-            <button type="button" data-variant="ghost" data-open-diagnostics>诊断</button>
             <button id="save" type="button" data-variant="primary">保存并检查</button>
           </div>
         </div>
@@ -98,7 +109,6 @@
           <div data-znet-actions>
             <button id="backServiceSources" type="button" data-variant="ghost">返回来源列表</button>
             <button id="editSource" type="button" data-variant="ghost">修改来源</button>
-            <button type="button" data-variant="ghost" data-open-diagnostics>诊断</button>
             <button id="refresh" type="button" data-variant="outline">重新检测</button>
             <button id="continueAccount" type="button" data-variant="primary" hidden>继续</button>
           </div>
@@ -108,8 +118,7 @@
       <section id="view-account" data-znet-view hidden>
         <div data-znet-panel>
           <div data-znet-panel-header>
-            <h2>授权此设备</h2>
-            <p>使用服务账号完成一次设备授权。</p>
+            <p><span id="authOrigin"></span></p>
           </div>
           <div data-znet-callout>
             <strong>密码不会保存</strong>
@@ -129,7 +138,6 @@
       <section id="view-subscriptions" data-znet-view hidden>
         <div data-znet-panel>
           <div data-znet-panel-header>
-            <h2>选择订阅</h2>
             <p id="subscriptionHint">选择要交给客户端托管的订阅，然后确认关联。</p>
           </div>
           <div id="subscriptionList" data-znet-callout>
@@ -145,36 +153,53 @@
       </section>
 
       <section id="view-complete" data-znet-view hidden>
-        <div data-znet-panel>
-          <div data-znet-panel-header>
-            <h2>连接完成</h2>
-            <p>此来源已交给客户端现有的托管订阅流程。</p>
-          </div>
-          <dl data-znet-summary>
-            <div><dt>名称</dt><dd id="completeName">—</dd></div>
-            <div><dt>服务</dt><dd id="completeOrigin">—</dd></div>
-            <div><dt>账号</dt><dd id="completeAccount">—</dd></div>
-            <div><dt>上次订阅同步</dt><dd id="lastSync">暂无记录</dd></div>
-            <div><dt>自动同步</dt><dd id="completeSyncInterval">每 15 分钟</dd></div>
-          </dl>
-          <div data-znet-actions>
-            <button id="backCompleteSources" type="button" data-variant="ghost">返回来源列表</button>
-            <button id="manageSource" type="button" data-variant="ghost">管理来源</button>
-            <button id="removeSource" type="button" data-variant="ghost">移除来源</button>
-            <button id="reauthorize" type="button" data-variant="outline">重新授权</button>
-            <button id="changeSubscription" type="button" data-variant="outline">切换订阅</button>
-            <button id="syncNow" type="button" data-variant="primary">立即同步</button>
-          </div>
+        <div class="bar">
+          <h1 class="grow">我的订阅</h1>
+          <small id="syncCaption">上次同步 <time id="lastSync"></time></small>
+          <button id="syncNow" type="button" data-variant="primary"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 10A8.5 8.5 0 0 0 6 5.8L3 9m0-5v5h5m-4.5 5A8.5 8.5 0 0 0 18 18.2l3-3.2m0 5v-5h-5"/></svg> 立即同步</button>
         </div>
-        <div data-znet-panel>
-          <div data-znet-panel-header>
-            <h2>服务消息</h2>
-            <p>消息由服务只读投影到客户端；打开后会同步已读状态。</p>
+        <div id="usage">
+          <svg class="scenery" viewBox="0 0 610 171" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="haze"><stop offset=".36" stop-color="currentColor" stop-opacity="0"/><stop offset=".76" stop-color="currentColor" stop-opacity="1"/></linearGradient></defs><circle fill="currentColor" opacity=".105" cx="493" cy="52" r="31"/><g id="waves" fill="none" stroke="url(#haze)" stroke-width=".85"></g><g stroke="currentColor" fill="none" opacity=".55" stroke-width="1.15" stroke-linecap="round"><path d="M392 32q5-2 8 2 3-5 8-5m7 13q4-2 6 1 2-4 6-4"/></g></svg>
+          <div class="plan"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg><strong id="completeName"></strong></div>
+          <div id="usageFacts" hidden>
+            <div class="quantity"><b id="remaining"></b><span id="unit"></span>剩余流量</div>
+            <progress id="quota" aria-label="流量已用比例"></progress>
+            <div class="bar"><span id="used"></span><span id="total"></span></div>
           </div>
-          <div id="messageList" data-znet-status-list>
-            <div data-znet-callout><strong>尚未同步消息</strong>点击“立即同步”读取最近消息。</div>
-          </div>
+          <p id="noUsage">暂无用量数据</p>
         </div>
+        <div class="bar facts">
+          <span id="expiry"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 3v4m10-4v4M3 10h18"/></svg><time id="expires"></time></span>
+          <span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3.5 2"/></svg><span id="completeSyncInterval"></span></span>
+          <button id="changeSubscription" type="button" data-variant="ghost">切换订阅 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16l-4-4m4 14H4l4 4"/></svg></button>
+        </div>
+        <div class="bar"><h2>最近消息</h2><button type="button" id="allMessages" data-variant="ghost">查看全部 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button></div>
+        <div id="messageList"></div>
+      </section>
+
+      <section id="view-inbox" data-znet-view hidden>
+        <div class="bar">
+          <h1>服务消息</h1>
+          <button id="refreshMessages" type="button" data-variant="outline"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 10A8.5 8.5 0 0 0 6 5.8L3 9m0-5v5h5m-4.5 5A8.5 8.5 0 0 0 18 18.2l3-3.2m0 5v-5h-5"/></svg> 刷新</button>
+        </div>
+        <div class="filters"><button type="button" aria-pressed="true" id="all">全部</button><button type="button" aria-pressed="false" id="unread">未读</button></div>
+        <div id="inboxList"></div>
+        <button type="button" id="moreMessages" data-variant="ghost" hidden>加载更早的消息</button>
+      </section>
+      <section id="view-article" data-znet-view hidden>
+        <article id="messageDialog" aria-labelledby="messageDetailTitle">
+          <div class="bar">
+            <button id="closeMessage" type="button" data-variant="ghost"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg> 返回</button>
+            <small id="messageIndex"></small>
+            <button id="previous" aria-label="上一条" type="button" data-variant="outline"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+            <button id="next" aria-label="下一条" type="button" data-variant="outline"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+          </div>
+          <header class="connect-message-dialog-header">
+            <h1 id="messageDetailTitle"></h1>
+            <p id="messageDetailMeta"></p>
+          </header>
+          <div id="messageDetailBody" class="connect-message-dialog-body" tabindex="0" role="region" aria-labelledby="messageDetailTitle"></div>
+        </article>
       </section>
 
       <section id="view-diagnostics" data-znet-view hidden>
@@ -183,7 +208,8 @@
             <h2>技术诊断</h2>
             <p>只在需要排查问题时查看，不影响来源配置。</p>
           </div>
-          <pre id="diagnostics" data-znet-code>尚未运行</pre>
+          <div id="checks"></div>
+          <details><summary>技术详情</summary><pre id="diagnostics" data-znet-code>尚未运行</pre></details>
           <div data-znet-actions>
             <button id="resetLocal" type="button" data-variant="ghost">清除本机关联</button>
             <button id="closeDiagnostics" type="button" data-variant="ghost">返回</button>
@@ -191,18 +217,15 @@
           </div>
         </div>
       </section>
-      <dialog id="messageDialog" class="connect-message-dialog" aria-labelledby="messageDetailTitle" aria-describedby="messageDetailBody">
-        <div class="connect-message-dialog-header">
-          <h2 id="messageDetailTitle">服务消息</h2>
-          <p id="messageDetailMeta"></p>
-        </div>
-        <div id="messageDetailBody" class="connect-message-dialog-body"></div>
-        <div class="connect-message-dialog-footer">
-          <button id="closeMessage" type="button" data-variant="outline">关闭</button>
-        </div>
-      </dialog>
     </section>
+    <dialog id="confirmation" aria-labelledby="question">
+      <p id="question"></p>
+      <div data-znet-actions>
+        <button id="cancel" type="button" data-variant="outline">取消</button>
+        <button id="confirm" type="button" data-variant="primary">确认</button>
+      </div>
+    </dialog>
+    <template id="speaker"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9h5l11-5v16L8 15H3ZM8 9v6m-3 0 1 5h3l-1-5M22 10v4"/></svg></template>
   </main>
-
 </body>
 </html>

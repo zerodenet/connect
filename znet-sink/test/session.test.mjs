@@ -113,7 +113,7 @@ test('renewal never adopts a different account or device or retries a definitive
       if (!result) throw sessionError('authorization_revoked','revoked');
       return result;
     };
-    assert.throws(()=>runSessionSync(acquireSession(io)),{connectCode:result?'reauthorization_required':'authorization_revoked'});
+    assert.throws(()=>runSessionSync(acquireSession(io)),{connectCode:result?'invalid_session_response':'authorization_revoked'});
     assert.equal(calls,1);
     assert.equal(current().access_credential,'a1');
     assert.equal(published.length,0);
@@ -298,5 +298,26 @@ test('a live binding reservation blocks a second apply and a crashed one expires
   assert.equal(JSON.parse(raw).remote_subscription_id,'two');
   for (const key of ['usage','usage_checked_at','usage_error']) {
     assert.equal(published['subscription/'+key],null);
+  }
+});
+
+test('invalid rotation response retains the original account and recovers with its ticket', async () => {
+  for (const run of [runSessionSync, runSessionAsync]) {
+    const {io,current} = fixture();
+    io.prepare = () => ({body:'sealed',expires:now+30,keyId:'key',ticket:{token:'receipt',until:now+3600}});
+    io.send = () => ({...next,renewal_credential:''});
+    await assert.rejects(async () => run(acquireSession(io)), {connectCode:'invalid_session_response'});
+    assert.equal(current().renewal_credential, 'r1');
+    assert.equal(current().pending.body, undefined);
+    io.recover = token => {
+      assert.equal(token, 'receipt');
+      return {operation:'authorization.resume',body:'resume',expires:now+30,keyId:'key'};
+    };
+    io.send = request => {
+      assert.equal(request.operation, 'authorization.resume');
+      return next;
+    };
+    assert.equal((await run(acquireSession(io))).credential,'a2');
+    assert.deepEqual(current(),next);
   }
 });

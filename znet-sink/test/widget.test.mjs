@@ -118,8 +118,8 @@ test('expired or missing session never exposes cached usage or messages as live'
     assert.equal(invoke('status.get').phase,'needs-authorization');
     assert.equal(invoke('lifecycle.host_start').restored,false);
     const widget = invoke('widget.overview');
-    assert.equal(widget.statusLabel,'待授权');
-    assert.equal(widget.action.route,'authorization.s');
+    assert.equal(widget.statusLabel,'待核验');
+    assert.equal(widget.action.route,'overview.s');
     assert.equal(widget.progress, undefined);
     assert.doesNotMatch(JSON.stringify(widget), /private/);
   }

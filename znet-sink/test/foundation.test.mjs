@@ -107,6 +107,7 @@ test('scheduled actions refresh usage, binding and messages separately within th
   let record = null;
   let missingRecord = false;
   let staleBinding = false;
+  let taskWriteFailure = false;
   const scheduledTasks = new Map();
   const hostSdkCall = raw => {
     const call = JSON.parse(raw);
@@ -131,6 +132,9 @@ test('scheduled actions refresh usage, binding and messages separately within th
         return ok(true);
       case 'storage_put':
         assert.equal(call.arguments.area,'cache');
+        if (call.arguments.key.endsWith('/messages/page')) {
+          assert.equal(JSON.parse(Buffer.from(call.arguments.value, 'base64')).next_cursor, 'older');
+        }
         return ok(true);
       case 'storage_compare_exchange': {
         const {key,expected,updates} = call.arguments;
@@ -146,6 +150,10 @@ test('scheduled actions refresh usage, binding and messages separately within th
       case 'persistent_secret_delete': return ok(true);
       case 'schedule_list': return ok([...scheduledTasks.values()]);
       case 'schedule_put':
+        if (taskWriteFailure) {
+          taskWriteFailure = false;
+          return JSON.stringify({version:1,ok:false,error:{code:'busy'}});
+        }
         scheduledTasks.set(call.arguments.taskId, call.arguments);
         return ok(call.arguments);
       case 'crypto_digest':
@@ -180,7 +188,7 @@ test('scheduled actions refresh usage, binding and messages separately within th
           : operation === 'subscriptions.get-content'
             ? (unchanged ? {not_modified: true, revision: 'rev-2'}
               : {subscription_id:'subscription-1', not_modified: false, content: subscriptionContent, display_name: 'Primary', format: 'znet-sink', revision: 'rev-2'})
-          : {messages: [{message_id: 'message-1', title: 'Hello', published_at: now, read_at: null}]};
+          : {next_cursor:'older', messages: [{message_id: 'message-1', title: 'Hello', published_at: now, read_at: null}]};
         return ok({plaintextBase64: Buffer.from(JSON.stringify({
           protocol_version: 1, operation, request_id: responseRequestId,
           issued_at: now, expires_at: now + 60,
@@ -241,6 +249,13 @@ test('scheduled actions refresh usage, binding and messages separately within th
     assert.ok(callsInInvocation <= 32, `${kind} used ${callsInInvocation} host calls`);
     return result;
   };
+  const autoSources = pluginInput.state['sources/index'];
+  pluginInput.state['sources/index'] = JSON.stringify([{...JSON.parse(autoSources)[0],sync_interval_seconds:0}]);
+  for (const task of ['sync','usage','messages']) {
+    assert.equal(runScheduled(task).value.reason, 'manual_sync');
+    assert.equal(callsInInvocation, 0);
+  }
+  pluginInput.state['sources/index'] = autoSources;
   const usageResult = runScheduled('usage');
   assert.equal(usageResult.value.ok, true);
   const result = runScheduled('sync');
@@ -313,12 +328,29 @@ test('scheduled actions refresh usage, binding and messages separately within th
   assert.equal(encodedResult.value.ok, true);
   assert.equal(appliedSubscription.content, subscriptionContent);
 
+  // The host may have applied content just before a previous VM died.
+  const bindingKey = 'source/source-1/subscription/binding';
+  const sessionKey = 'source/source-1/session/metadata';
+  pluginInput.state[sessionKey] = '{broken';
+  const repaired = runScheduled('sync');
+  assert.equal(repaired.value.ok, true);
+  assert.equal(decodeState(repaired.state_updates[sessionKey]).user_id,'user-1');
+  pluginInput.state[sessionKey] = repaired.state_updates[sessionKey];
+  scheduledTasks.clear();
+  taskWriteFailure = true;
+  const interrupted = {...decodeState(pluginInput.state[bindingKey]),writing:{id:'dead',until:1}};
+  pluginInput.state[bindingKey] = Buffer.from(JSON.stringify(interrupted)).toString('base64');
+  assert.equal(runScheduled('sync').value.ok,true);
+  assert.equal(subscriptionRequests.at(-1).known_revision,null);
+  assert.equal(decodeState(pluginInput.state[bindingKey]).writing,undefined);
+  assert.deepEqual([...scheduledTasks.keys()],['connect-messages-source-1']);
   unchanged = true;
   const appliesBefore = methods.filter(method => method === 'subscription_apply').length;
   const metadataBefore = methods.filter(method => method === 'subscription_metadata_update').length;
   const completedBefore = methods.filter(method => method === 'subscription_sync_complete').length;
   const unchangedResult = runScheduled('sync');
   assert.equal(unchangedResult.value.ok, true);
+  assert.equal(scheduledTasks.size,2);
   assert.equal(unchangedResult.value.changed, false);
   assert.equal(methods.filter(method => method === 'subscription_apply').length, appliesBefore);
   assert.equal(methods.filter(method => method === 'subscription_metadata_update').length, metadataBefore);

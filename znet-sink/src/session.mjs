@@ -34,7 +34,7 @@ export function checkedSession(value, identity, now, expectedUser) {
       !Number.isSafeInteger(value.access_expires_at) || value.access_expires_at <= now ||
       typeof value.access_credential !== 'string' || !value.access_credential ||
       typeof value.renewal_credential !== 'string' || !value.renewal_credential) {
-    throw sessionError('reauthorization_required', '设备会话不完整或账号不一致，请重新授权。');
+    throw sessionError('invalid_session_response', '服务返回的设备会话不完整或账号不一致，请稍后重试。');
   }
   return {...sessionSummary(value), access_credential: value.access_credential, renewal_credential: value.renewal_credential};
 }
@@ -120,7 +120,15 @@ export function* acquireSession(io, force = false) {
       }
       throw error;
     }
-    yield* replace(checkedSession(next, identity, now, current.user_id));
+    let verified;
+    try { verified = checkedSession(next, identity, now, current.user_id); }
+    catch (error) {
+      // The server may have rotated credentials. Do not replay a response
+      // known to be unusable, or discard the device-bound recovery tickets.
+      if (pending.tickets?.length) yield* replace({...current,pending:{tickets:pending.tickets}});
+      throw error;
+    }
+    yield* replace(verified);
   } else if (legacy) {
     if (!current.renewal_credential) throw expired();
     yield* replace(checkedSession(current, identity, now));

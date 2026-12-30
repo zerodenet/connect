@@ -78,7 +78,14 @@ export default function connectComponent() {
     if (typeof value === 'string') value = JSON.parse(value);
     return value;
   };
-  const parseStored = (key) => parseStoredValue(state[key]);
+  const parseStored = (key) => {
+    try { return parseStoredValue(state[key]); }
+    catch (error) {
+      // A damaged display cache must not prevent dispatch to the vault-backed task.
+      if (key.endsWith('/session/metadata')) return null;
+      throw error;
+    }
+  };
   const sources = parseStored('sources/index') || [];
   const configured = Array.isArray(sources) && sources.length > 0;
   const sourceStateKey = (source, suffix) => `source/${source.id}/${suffix}`;
@@ -174,7 +181,7 @@ export default function connectComponent() {
   if (scheduledAction) {
     const [prefix, kind] = scheduledAction;
     return scheduledSync(invocation.action.slice(prefix.length), kind, {
-      sources, state, invocation, sourceStateKey, parseStoredValue, envelope,
+      sources, state, invocation, sourceStateKey, parseStoredValue, parseStored, envelope,
       base64, utf8, unbase64, decodeUtf8, hostSdkCall: globalThis.hostSdkCall,
     });
   }

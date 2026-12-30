@@ -58,6 +58,8 @@ try {
     let configuration = {};
     let lastRequest = null;
     let messageRead = false;
+    let markReadCount = 0;
+    let position = null;
     let failNextStateWrite = false;
     let failNextSessionStateWrite = false;
     let failNextSubscriptionList = false;
@@ -68,6 +70,14 @@ try {
     let communicationEnabled = true;
     let missingDeviceKey = false;
     let dropLogin = 0;
+    let dropPassword = 0;
+    let failTask = false;
+    let malformedPassword = false;
+    globalThis.__failTask = () => { failTask = true; };
+    globalThis.__failPassword = malformed => {
+      malformedPassword = malformed;
+      dropPassword = malformed ? 0 : 2;
+    };
     let receipt = null;
     let recoveredLogin = false;
     let configurationSaves = 0;
@@ -87,6 +97,7 @@ try {
         if (lastRequest.authorization.credential !== 'correct horse' || lastRequest.body.account !== 'user@example.com') {
           throw new Error('management page sent unexpected credentials');
         }
+        if (malformedPassword) { malformedPassword = false; return {user_id:'other'}; }
         return {
           user_id: '42', device_id: lastRequest.device_id,
           access_credential: 'access-token', access_expires_at: value.now + 3600,
@@ -126,12 +137,29 @@ try {
         };
       }
       if (operation === 'messages.list') {
-        return {messages: [{message_id: '9', title: 'Acceptance notice', published_at: value.now, read_at: messageRead ? value.now : null}], next_cursor: null};
+        if (lastRequest.body.cursor === 'older') return {messages: [
+          {message_id:'8', title:'服务维护通知', published_at:value.now - 86400, read_at:value.now},
+          {message_id:'7', title:'历史公告', published_at:value.now - 172800, read_at:value.now},
+        ], next_cursor:null};
+        return {messages: [
+          {message_id: '9', title: 'Acceptance notice', published_at: value.now, read_at: messageRead ? value.now : null},
+          {message_id: '8', title: '服务维护通知', published_at: value.now - 86400, read_at: value.now},
+        ], next_cursor: 'older'};
       }
       if (operation === 'messages.get') {
-        return {message_id: '9', title: 'Acceptance notice', body: 'Installed management flow works.', published_at: value.now, read_at: messageRead ? value.now : null};
+        if (lastRequest.body.message_id === '8') {
+          return {message_id:'8', title:'服务维护通知', body:'维护已结束。', published_at:value.now - 86400, read_at:value.now};
+        }
+        return {message_id: '9', title: 'Acceptance notice', body: [
+          'Installed management flow works. 请检查 `path` 字段。',
+          '**处理方法：**',
+          '1. 检查客户端版本。\n2. 更新订阅。\n3. 再次确认。',
+          '<img src=x> [外部](https://example.invalid/) ' + 'A'.repeat(80),
+          '这是一段较长的公告正文。'.repeat(50),
+        ].join('\n\n'), published_at: value.now, read_at: messageRead ? value.now : null};
       }
       if (operation === 'messages.mark-read') {
+        markReadCount++;
         messageRead = true;
         return {message_id: '9', read_at: value.now};
       }
@@ -145,6 +173,10 @@ try {
           return {status: 200, headers: {'content-type': 'application/json'}, body: JSON.stringify(value.capabilities)};
         }
         if (args.url !== `${value.origin}/.well-known/zerodenet-connect/v1/exchange`) throw new Error(`unexpected URL ${args.url}`);
+        if (lastRequest?.operation === 'authorization.password' && dropPassword > 0) {
+          dropPassword--;
+          throw new Error('password transport unavailable');
+        }
         if (lastRequest?.operation === 'authorization.password-resumable' && dropLogin>0) {
           if (!lastRequest.body.recovery_token || (receipt && receipt !== lastRequest.body.recovery_token)) throw Error('unstable login receipt');
           receipt = lastRequest.body.recovery_token;
@@ -239,6 +271,7 @@ try {
       }
       if (method === 'schedule_list') return [...tasks.values()];
       if (method === 'schedule_put') {
+        if (failTask) { failTask = false; throw Error('schedule unavailable'); }
         const task = {taskId: args.taskId, action: args.action, intervalSeconds: args.intervalSeconds};
         tasks.set(args.taskId, task);
         return task;
@@ -291,6 +324,20 @@ try {
       logs: {write: (component, level, message, fields) =>
         capabilityCall(component, 'plugin.logs.write', 'self', 'log_write', {level, message, fields})},
     };
+    globalThis.__enableResume = snapshot => {
+      if (snapshot) {
+        configuration = snapshot.configuration;
+        for (const [key, item] of Object.entries(snapshot.state)) state.set(key, item);
+        for (const [key, item] of Object.entries(snapshot.cache)) cache.set(key, item);
+        for (const [key, item] of Object.entries(snapshot.secrets)) secrets.set(key, item);
+        for (const [key, item] of Object.entries(snapshot.tasks)) tasks.set(key, item);
+        messageRead = snapshot.messageRead;
+        znetPlugin.navigation.initial = () => ({...snapshot.position, resumed: true});
+      }
+      znetPlugin.navigation.remember = async (route, reference) => {
+        position = route ? {route, reference} : null;
+      };
+    };
     globalThis.__restoreAndRetireOnSave = snapshot => {
       configuration = structuredClone(snapshot.configuration);
       for (const [key, item] of Object.entries(snapshot.state)) state.set(key, structuredClone(item));
@@ -308,7 +355,7 @@ try {
       tasks: Object.fromEntries(tasks),
       calls: structuredClone(calls),
       managedUsage: Object.fromEntries(managedUsage),
-      messageRead, recoveredLogin,
+      messageRead, recoveredLogin, markReadCount, position, cache: Object.fromEntries(cache),
     });
     globalThis.__connectAcceptanceFailNextStateWrite = () => { failNextStateWrite = true; };
     globalThis.__connectAcceptanceFailNextSessionStateWrite = () => { failNextSessionStateWrite = true; };
@@ -422,10 +469,10 @@ try {
     assert.deepEqual(restored.state['sources/index'], [added]);
     assert.equal(restored.state['sources/pending'], undefined);
     await recovered.locator('#backServiceSources').click();
-    recovered.once('dialog', dialog => dialog.accept());
     await recovered.getByRole('button', {name: '移除来源 测试来源'}).click();
+    await recovered.locator('#confirm').click();
     const empty = await mountManagement(await retire(recovered));
-    await empty.locator('#sourceList').getByText('尚未添加来源').waitFor();
+    await empty.locator('#welcome').getByText('连接你的订阅服务').waitFor();
     const cleared = await empty.evaluate(() => globalThis.__connectAcceptanceSnapshot());
     assert.deepEqual(cleared.state['sources/index'], []);
     assert.deepEqual(JSON.parse(cleared.configuration.provider_origins), []);
@@ -530,13 +577,170 @@ try {
   assert.equal(retried.state[`source/${pendingSource.id}/subscription/pending_removal`], undefined);
   assert.ok(retried.calls.some(call => call.method === 'subscription_remove' && call.args.subscriptionId === 'connect:panel-example:7'));
   assert.match(await page.locator('#messageList').textContent(), /Acceptance notice/u);
-  await page.locator('#messageList button', {hasText: '查看'}).click();
-  await page.locator('#messageDialog').waitFor({state: 'visible'});
-  assert.equal(await page.locator('#messageDetailBody').textContent(), 'Installed management flow works.');
+  assert.equal(await page.locator('#remaining').textContent(), '625');
+  assert.equal(await page.locator('#quota').evaluate(node => node.value), .375);
+  assert.equal(await page.locator('#unreadCount').textContent(), '1');
+  await page.locator('#allMessages').click();
+  await page.locator('#moreMessages').click();
+  await page.locator('#inboxList').getByText('历史公告').waitFor();
+  assert.equal(await page.locator('#inboxList button').count(), 3);
+  assert.equal(await page.locator('#moreMessages').isVisible(), false);
+  assert.equal((await page.evaluate(() => globalThis.__connectAcceptanceSnapshot())).markReadCount, 0);
+  await page.locator('#unread').click();
+  await page.locator('#inboxList button').waitFor();
+  await page.locator('#home').click();
+  const viewport = page.viewportSize();
+  await page.setViewportSize({width: 832, height: 377});
+  const openNotice = () => page.locator('#messageList button', {hasText: 'Acceptance notice'}).click();
+  const dialog = page.locator('#messageDialog');
+  const article = page.locator('#messageDetailBody');
+  await page.evaluate(() => globalThis.__enableResume());
+  await openNotice();
+  await dialog.waitFor({state: 'visible'});
+  const checkLayout = () => dialog.evaluate(node => {
+    const rect = id => document.getElementById(id).getBoundingClientRect();
+    const body = document.getElementById('messageDetailBody');
+    const bounds = node.getBoundingClientRect();
+    return {
+      fits: bounds.top >= 0 && bounds.bottom <= innerHeight && bounds.width <= innerWidth,
+      title: rect('messageDetailTitle').top >= bounds.top && rect('messageDetailTitle').bottom <= rect(body.id).top,
+      close: rect('closeMessage').bottom <= bounds.bottom && rect('closeMessage').bottom <= rect(body.id).top,
+      scrollable: body.scrollHeight > body.clientHeight && body.clientHeight > 80 && body.scrollWidth <= body.clientWidth,
+      atStart: body.scrollTop === 0 && node.scrollTop === 0,
+    };
+  });
+  const expected = {fits:true, title:true, close:true, scrollable:true, atStart:true};
+  assert.deepEqual(await checkLayout(), expected);
+  assert.equal(await article.locator('strong').textContent(), '处理方法：');
+  assert.equal(await article.locator('code').textContent(), 'path');
+  assert.equal(await article.locator('ol li').count(), 3);
+  assert.match(await article.textContent(), /<img src=x>/);
+  assert.equal(await article.locator('img,script,a').count(), 0);
+  await article.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  assert.deepEqual(await checkLayout(), {...expected, atStart:false});
+  await page.waitForFunction(() => globalThis.__connectAcceptanceSnapshot().messageRead);
+  const reading = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.deepEqual(reading.position, {route: 'overview.' + pendingSource.id, reference: '9'});
+  assert.equal(reading.markReadCount, 1);
+  // A stale summary and pending maintenance must not cause a second write on resume.
+  reading.cache['source/' + pendingSource.id + '/messages/page'].items[0].read_at = null;
+  reading.state['source/' + pendingSource.id + '/subscription/pending_removal'] = {id:'old'};
+  reading.tasks = {};
+  const restored = await context.newPage();
+  await restored.goto(pathToFileURL(managementPage).href);
+  await restored.evaluate(snapshot => globalThis.__enableResume(snapshot), reading);
+  await restored.addStyleTag({path: managementStyle});
+  await restored.addScriptTag({url: `data:text/javascript;base64,${signedScript.toString('base64')}`});
+  await restored.locator('#messageDialog').waitFor({state: 'visible'});
+  assert.equal(await restored.locator('#messageDetailTitle').textContent(), 'Acceptance notice');
+  const afterResume = await restored.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.equal(afterResume.markReadCount, 0);
+  assert.equal(afterResume.calls.some(call => ['subscription_remove', 'schedule_put', 'subscription_apply'].includes(call.method)), false);
+  await restored.close();
+
+  // Cold visits and delayed notifications must recheck the vault. A restored
+  // view can read the current state, but cannot replay authorization or writes.
+  const previousVisit = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  const mountVisit = async initial => {
+    const view = await context.newPage();
+    await view.goto(pathToFileURL(managementPage).href);
+    await view.evaluate(async ({snapshot, initial}) => {
+      globalThis.__enableResume(snapshot);
+      const id = snapshot.state['sources/index'][0].id;
+      await znetPlugin.storage.putJson(null, 'state', `source/${id}/session/metadata`, '{broken');
+      znetPlugin.navigation.initial = () => initial;
+    }, {snapshot:previousVisit, initial});
+    await view.addStyleTag({path: managementStyle});
+    await view.addScriptTag({url: `data:text/javascript;base64,${signedScript.toString('base64')}`});
+    return view;
+  };
+  for (const [route,target] of [['subscriptions.'+pendingSource.id,'subscriptions'],
+    ['authorization.'+pendingSource.id,'account'],['add','source']]) {
+    const view = await mountVisit({route,resumed:true});
+    await view.locator('#view-'+target).waitFor();
+    await view.locator('#workspaceMain:not([aria-busy])').waitFor();
+    assert.equal(await view.locator('#password').inputValue(),'');
+    const resumed = await view.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    assert.equal(resumed.calls.some(c => ['subscription_apply','schedule_put','subscription_remove'].includes(c.method)),false);
+    await view.close();
+  }
+  const delayed = await mountVisit({route:'authorization.'+pendingSource.id});
+  await delayed.locator('#view-complete').waitFor();
+  await delayed.locator('#workspaceMain:not([aria-busy])').waitFor();
+  assert.equal((await delayed.evaluate(() => globalThis.__connectAcceptanceSnapshot())).state[`source/${pendingSource.id}/session/metadata`].user_id,'42');
+  await delayed.close();
+  const cold = await mountVisit(null);
+  await cold.locator('#view-complete').waitFor();
+  await cold.locator('#workspaceMain:not([aria-busy])').waitFor();
+  assert.equal(await cold.locator('#messageDialog').isVisible(), false);
+  await cold.locator('#manageSource').click();
+  await cold.locator('#sourceName').fill('未保存的修改');
+  await cold.locator('[data-open-diagnostics]').click();
+  await cold.locator('#diagnose').click();
+  await cold.locator('#checks [data-state="ready"]').first().waitFor();
+  await cold.locator('#closeDiagnostics').click();
+  assert.equal(await cold.locator('#sourceName').inputValue(), '未保存的修改');
+  await cold.locator('#home').click();
+  await cold.locator('#manageSource').click();
+  assert.equal(await cold.locator('#sourceName').inputValue(), 'Acceptance ZBoard');
+  // Losing derived public state must not stop reconciliation of all tasks.
+  await cold.evaluate(async id => {
+    await znetPlugin.storage.delete(null,'state',`source/${id}/session/metadata`);
+    globalThis.__failTask();
+  },pendingSource.id);
+  await cold.locator('[data-sync-interval="21600"]').click();
+  await cold.locator('#save').click();
+  await cold.locator('#view-sources').waitFor();
+  const partial = await cold.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.equal(Object.values(partial.tasks).filter(t => t.intervalSeconds === 21600).length,2);
+  assert.match(await cold.locator('#notice').textContent(), /后台同步任务未更新/u);
+  await cold.locator('#sourceList button',{hasText:'查看连接'}).click();
+  await cold.locator('#view-complete').waitFor();
+  const repaired = await cold.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.equal(Object.values(repaired.tasks).filter(t => t.intervalSeconds === 21600).length,3);
+  await cold.locator('#backCompleteSources').click();
+  await cold.locator('#reauthorize').click();
+  for (const malformed of [false,true]) {
+    await cold.evaluate(bad => globalThis.__failPassword(bad),malformed);
+    await cold.locator('#account').fill('user@example.com');
+    await cold.locator('#password').fill('correct horse');
+    await cold.locator('#login').click();
+    await cold.locator('#workspaceMain:not([aria-busy])').waitFor();
+    const failed = await cold.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    const key = `source/${pendingSource.id}/session/current`;
+    assert.equal(failed.secrets[key],repaired.secrets[key]);
+    assert.equal(failed.position.route,'authorization.'+pendingSource.id);
+    assert.equal(await cold.locator('#view-account').isVisible(),true);
+  }
+  await cold.close();
+  await page.bringToFront();
   await page.locator('#closeMessage').click();
-  await page.locator('#messageDialog').waitFor({state: 'hidden'});
+  await dialog.waitFor({state: 'hidden'});
+  await page.setViewportSize({width: 338, height: 377});
+  await openNotice();
+  await dialog.waitFor({state: 'visible'});
+  assert.deepEqual(await checkLayout(), expected);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state: 'hidden'});
+  await page.waitForFunction(() => globalThis.__connectAcceptanceSnapshot().position?.reference === undefined);
+  assert.equal(await page.evaluate(() => globalThis.__connectAcceptanceSnapshot().position.route), 'overview.' + pendingSource.id);
+  await page.setViewportSize(viewport);
+  await page.locator('#inbox').click();
+  await page.locator('#unread').click();
+  await page.locator('#inboxList').getByText('没有未读消息').waitFor();
+  await page.locator('#all').click();
+  await page.locator('#inboxList button').first().click();
+  await page.locator('#next').click();
+  await page.locator('#messageDetailTitle').getByText('服务维护通知').waitFor();
+  assert.equal(await page.locator('#next').isDisabled(), false);
+  await page.locator('#previous').click();
+  await page.locator('#messageDetailTitle').getByText('Acceptance notice').waitFor();
+  await page.locator('#closeMessage').click();
+  await page.locator('#view-inbox').waitFor();
+  assert.equal((await page.evaluate(() => globalThis.__connectAcceptanceSnapshot())).markReadCount, 1);
 
   await page.locator('#backCompleteSources').click();
+  assert.equal(await page.evaluate(() => globalThis.__connectAcceptanceSnapshot().position.route), 'sources');
   await page.evaluate(() => globalThis.__connectAcceptanceRejectConcurrentStateReads());
   await page.locator('#sourceList button', {hasText: '查看连接'}).click();
   await page.locator('#view-complete').waitFor({state: 'visible'});
@@ -555,13 +759,16 @@ try {
   assert.match(await page.locator('#notice').textContent(), /来源设置已保存，自动同步：每 6 小时/u);
   await page.locator('#sourceList button', {hasText: '管理来源'}).click();
   await page.locator('#view-source').waitFor({state: 'visible'});
-  await page.locator('[data-sync-interval="0"]').click();
+  await page.locator('#autoSync').click();
+  assert.equal(await page.locator('#syncIntervals').isVisible(), false);
   await page.locator('#save').click();
   scheduled = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
   assert.deepEqual(scheduled.tasks, {});
   assert.ok(scheduled.calls.some(call => call.method === 'schedule_delete'));
   assert.equal(scheduled.configurationSaves, configurationSavesBeforeIntervalEdit);
   await page.locator('#sourceList button', {hasText: '管理来源'}).click();
+  assert.equal(await page.locator('#autoSync').getAttribute('aria-checked'), 'false');
+  await page.locator('#autoSync').click();
   await page.locator('[data-sync-interval="3600"]').click();
   await page.locator('#save').click();
   scheduled = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
@@ -583,11 +790,12 @@ try {
   assert.equal(recovered.state[`source/${pendingSource.id}/subscription/binding`].remote_subscription_id, '8');
   assert.equal(Object.values(recovered.tasks).filter(t=>!t.lastAttempt).length, 3);
   await page.evaluate(() => globalThis.__lostDevice());
+  await page.locator('#backCompleteSources').click();
   await page.locator('#reauthorize').click();
   await page.locator('#account').fill('user@example.com');
   await page.locator('#password').fill('correct horse');
-  page.once('dialog', dialog => dialog.accept());
   await page.locator('#login').click();
+  await page.locator('#confirm').click();
   await page.locator('#view-subscriptions').waitFor({state:'visible',timeout:8000});
   const reissued=await page.evaluate(()=>globalThis.__connectAcceptanceSnapshot());
   assert.equal(reissued.recoveredLogin,true);
@@ -598,11 +806,12 @@ try {
   await page.locator('#bindSubscription').click();
   await page.locator('#view-complete').waitFor({state:'visible'});
   await page.evaluate(() => globalThis.__regeneratedKey());
+  await page.locator('#backCompleteSources').click();
   await page.locator('#reauthorize').click();
   await page.locator('#account').fill('user@example.com');
   await page.locator('#password').fill('correct horse');
-  page.once('dialog', dialog => dialog.accept());
   await page.locator('#login').click();
+  await page.locator('#confirm').click();
   await page.locator('#view-subscriptions').waitFor({state:'visible',timeout:8000});
   const regenerated = await page.evaluate(()=>globalThis.__connectAcceptanceSnapshot());
   assert.notEqual(regenerated.state[root+'device/identity'].device_id,reissued.state[root+'device/identity'].device_id);
@@ -624,7 +833,13 @@ try {
   await page.locator('#sourceList button', {hasText: '查看连接'}).click();
   await page.locator('#view-service').waitFor({state: 'visible'});
   assert.equal(await page.locator('#serviceTitle').textContent(), 'ZBoard 尚未启用 Connect');
-  await page.evaluate(() => globalThis.__connectAcceptanceSetCommunication(true));
+  await page.evaluate(async id => {
+    globalThis.__connectAcceptanceSetCommunication(true);
+    await znetPlugin.storage.putJson(null,'cache',`source/${id}/messages/page`,{items:[null]});
+  }, pendingSource.id);
+  await page.locator('#refresh').click();
+  await page.locator('#view-complete').waitFor();
+  await page.locator('#workspaceMain:not([aria-busy])').waitFor();
 
   const snapshot = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
   assert.deepEqual(JSON.parse(snapshot.configuration.provider_origins), [origin]);
@@ -651,14 +866,27 @@ try {
   assert.equal(JSON.stringify(logEntries).includes('correct horse'), false);
   assert.equal(JSON.stringify(logEntries).includes('user@example.com'), false);
 
-  await page.locator('#backServiceSources').click();
+  await page.locator('#backCompleteSources').click();
   await page.locator('#addSource').click();
   await page.locator('#sourceName').fill('Other ZBoard');
   await page.locator('#providerOrigin').fill('https://other.example.com');
   await page.locator('#save').click();
+  await page.locator('#switchSource').click();
+  await page.locator('#sourceOptions button').filter({hasText:'Acceptance ZBoard'}).click();
+  await page.locator('#view-complete').waitFor();
+  await page.locator('#switchSource').click();
+  await page.locator('#sourceOptions button').filter({hasText:'Other ZBoard'}).click();
+  await page.locator('#view-service').waitFor();
+  assert.equal(await page.locator('#sections').isVisible(), false);
+  assert.equal(await page.locator('#completeAccount').textContent(), '—');
   await page.locator('#backServiceSources').click();
-  page.once('dialog', dialog => dialog.accept());
   await page.locator('#sourceList button[aria-label="移除来源 Acceptance ZBoard"]').click();
+  await page.locator('#cancel').click();
+  await page.locator('#workspaceMain:not([aria-busy])').waitFor();
+  assert.equal((await page.evaluate(() => globalThis.__connectAcceptanceSnapshot())).state['sources/index'].length, 2);
+  await page.locator('#sourceList button[aria-label="移除来源 Acceptance ZBoard"]').click();
+  await page.locator('#confirm').click();
+  await page.locator('#workspaceMain:not([aria-busy])').waitFor();
   const removed = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
   assert.equal(removed.state['sources/index'].length, 1);
   assert.equal(removed.state['sources/index'][0].name, 'Other ZBoard');
@@ -667,7 +895,7 @@ try {
   assert.equal(removed.state[`source/${source.id}/subscription/binding`], undefined);
   assert.ok(removed.calls.some(call => call.method === 'subscription_remove' &&
     call.args.subscriptionId === 'connect:panel-example:8' && call.args.removeAssociatedConfig === true));
-  const stickyNotice = await page.locator('[data-znet-settings-content]').evaluate(container => {
+  const stickyNotice = await page.locator('[data-znet-workspace-main]').evaluate(container => {
     container.style.height = '240px';
     container.style.overflow = 'auto';
     document.getElementById('sourceList').style.minHeight = '900px';
