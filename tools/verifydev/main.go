@@ -97,6 +97,7 @@ type sinkApplication struct {
 		Kind    string   `json:"kind"`
 		Entry   string   `json:"entry"`
 		Scripts []string `json:"scripts"`
+		Styles  []string `json:"styles"`
 	} `json:"pages"`
 	Files map[string]struct {
 		SHA256 string `json:"sha256"`
@@ -339,14 +340,31 @@ func verifySink(path, version string, key ed25519.PublicKey) error {
 			return errors.New("embedded capability registration differs")
 		}
 	}
-	if len(document.Pages) != 1 || document.Pages[0].ID != "manage" || document.Pages[0].Kind != "management" || document.Pages[0].Title == "" ||
-		document.Pages[0].Entry != "ui/manage/index.html" || len(document.Pages[0].Scripts) != 1 || document.Pages[0].Scripts[0] != "ui/manage/page.js" ||
-		!strings.Contains(string(files[document.Pages[0].Entry]), "data-znet-layout=\"settings\"") ||
-		!strings.Contains(string(files[document.Pages[0].Scripts[0]]), "znetPlugin.capabilities.call") ||
-		!strings.Contains(string(files[document.Pages[0].Scripts[0]]), "znetPlugin.configuration.save") {
+	if !validSinkManagement(document, files) {
 		return errors.New("ZNet Sink management page differs")
 	}
 	return nil
+}
+
+func validSinkManagement(document sinkApplication, files map[string][]byte) bool {
+	if len(document.Pages) != 1 {
+		return false
+	}
+	page := document.Pages[0]
+	if page.ID != "manage" || page.Kind != "management" || page.Title == "" ||
+		page.Entry != "ui/manage/index.html" ||
+		len(page.Scripts) != 1 || page.Scripts[0] != "ui/manage/page.js" ||
+		len(page.Styles) != 1 || page.Styles[0] != "ui/manage/style.css" {
+		return false
+	}
+	html := files[page.Entry]
+	script := files[page.Scripts[0]]
+	return bytes.Contains(html, []byte(`data-znet-layout="workspace"`)) &&
+		bytes.Contains(html, []byte("data-znet-workspace-nav")) &&
+		bytes.Contains(html, []byte("data-znet-workspace-main")) &&
+		len(bytes.TrimSpace(files[page.Styles[0]])) > 0 &&
+		bytes.Contains(script, []byte("znetPlugin.capabilities.call")) &&
+		bytes.Contains(script, []byte("znetPlugin.configuration.save"))
 }
 
 func hash(value []byte) []byte {
