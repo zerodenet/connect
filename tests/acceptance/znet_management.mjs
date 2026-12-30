@@ -205,6 +205,10 @@ try {
         return state.has(args.key) ? standardBase64(new TextEncoder().encode(JSON.stringify(state.get(args.key)))) : null;
       }
       if (method === 'storage_compare_exchange') {
+        if (args.key === 'sources/pending' && failNextStateWrite) {
+          failNextStateWrite = false;
+          throw new Error('fixture state write failed');
+        }
         const current = state.get(args.key);
         const raw = current == null ? null : standardBase64(new TextEncoder().encode(JSON.stringify(current)));
         if (args.expected !== raw) return false;
@@ -275,10 +279,6 @@ try {
           } finally { activeStateReads--; }
         },
         putJson: async (_component, _area, key, next) => {
-          if (key === 'sources/index' && failNextStateWrite) {
-            failNextStateWrite = false;
-            throw new Error('fixture state write failed');
-          }
           if (key.endsWith('/session/metadata') && failNextSessionStateWrite) {
             failNextSessionStateWrite = false;
             throw new Error('fixture session state write failed');
@@ -290,6 +290,15 @@ try {
       capabilities: {call: capabilityCall},
       logs: {write: (component, level, message, fields) =>
         capabilityCall(component, 'plugin.logs.write', 'self', 'log_write', {level, message, fields})},
+    };
+    globalThis.__restoreAndRetireOnSave = snapshot => {
+      configuration = structuredClone(snapshot.configuration);
+      for (const [key, item] of Object.entries(snapshot.state)) state.set(key, structuredClone(item));
+      const save = znetPlugin.configuration.save;
+      znetPlugin.configuration.save = async (...args) => {
+        await save(...args);
+        return new Promise(() => {});
+      };
     };
     globalThis.__connectAcceptanceSnapshot = () => ({
       configuration: structuredClone(configuration),
@@ -334,10 +343,101 @@ try {
     globalThis.__connectAcceptanceRejectConcurrentStateReads = () => { rejectConcurrentStateReads = true; };
   }, fixture);
 
+  // A configuration commit revokes the calling document in ZNet Sink. Its
+  // promise never settles, and only host storage survives the new document.
+  const signedScript = await readFile(managementScript);
+  async function verifyConfigurationReload() {
+    async function mountManagement(persisted = {configuration: {provider_origins: '[]'}, state: {}}, failWrite = false) {
+      const view = await context.newPage();
+      view.setDefaultTimeout(5000);
+      await view.goto(pathToFileURL(managementPage).href);
+      await view.evaluate(snapshot => globalThis.__restoreAndRetireOnSave(snapshot), persisted);
+      if (failWrite) await view.evaluate(() => globalThis.__connectAcceptanceFailNextStateWrite());
+      await view.addStyleTag({path: managementStyle});
+      await view.addScriptTag({url: `data:text/javascript;base64,${signedScript.toString('base64')}`});
+      return view;
+    }
+    async function retire(view) {
+      await view.waitForFunction(() => globalThis.__connectAcceptanceSnapshot().configurationSaves === 1);
+      const snapshot = await view.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+      await view.close();
+      return snapshot;
+    }
+    const adding = await mountManagement();
+    await adding.locator('#addSource').click();
+    await adding.locator('#sourceName').fill('测试来源');
+    await adding.locator('#providerOrigin').fill(origin);
+    await adding.locator('[data-sync-interval="1800"]').click();
+    await adding.locator('#save').click();
+    const committed = await retire(adding);
+    assert.deepEqual(JSON.parse(committed.configuration.provider_origins), [origin]);
+    const reopened = await mountManagement(committed);
+    await reopened.waitForFunction(() => {
+      const snapshot = globalThis.__connectAcceptanceSnapshot();
+      return snapshot.configurationSaves || snapshot.state['sources/index']?.length;
+    });
+    const resumed = await reopened.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    assert.equal(resumed.configurationSaves, 0, 'reopening must not overwrite the committed origins with an empty list');
+    assert.equal(resumed.state['sources/index'].length, 1);
+    const added = resumed.state['sources/index'][0];
+    assert.equal(added.name, '测试来源');
+    assert.equal(added.origin, origin);
+    assert.equal(added.sync_interval_seconds, 1800);
+    assert.equal(resumed.state['sources/pending'], undefined);
+    await reopened.locator('#continueAccount').waitFor({state: 'visible'});
+    await reopened.close();
+
+    // Re-opening again must not recreate the source or start another save.
+    const editing = await mountManagement(resumed);
+    await editing.getByRole('button', {name: '管理来源', exact: true}).click();
+    await editing.locator('#providerOrigin').fill('https://other.example.com');
+    await editing.locator('#save').click();
+    const edited = await retire(editing);
+    const confirmEdit = await mountManagement(edited);
+    await confirmEdit.locator('#sourceList').getByText('https://other.example.com', {exact: false}).waitFor();
+    const changed = await confirmEdit.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    assert.equal(changed.configurationSaves, 0);
+    assert.deepEqual(changed.state['sources/index'], [{...added, origin: 'https://other.example.com'}]);
+    await confirmEdit.close();
+
+    // A page closed before configuration commit must retain the original index.
+    const cancelled = await mountManagement({...edited, configuration: resumed.configuration});
+    await cancelled.locator('#notice').getByText('上次来源变更未生效', {exact: false}).waitFor();
+    const rejected = await cancelled.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    assert.equal(rejected.configurationSaves, 0);
+    assert.deepEqual(rejected.state['sources/index'], [added]);
+    assert.equal(rejected.state['sources/pending'], undefined);
+    await cancelled.close();
+
+    // Losing the final write is recoverable without resubmitting configuration.
+    const interrupted = await mountManagement(committed, true);
+    await interrupted.locator('#notice').getByText('fixture state write failed', {exact: false}).waitFor();
+    const failedCommit = await interrupted.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    assert.deepEqual(failedCommit.state, committed.state);
+    assert.equal(failedCommit.configurationSaves, 0);
+    await interrupted.close();
+    const recovered = await mountManagement(failedCommit);
+    await recovered.locator('#continueAccount').waitFor({state: 'visible'});
+    const restored = await recovered.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    assert.deepEqual(restored.state['sources/index'], [added]);
+    assert.equal(restored.state['sources/pending'], undefined);
+    await recovered.locator('#backServiceSources').click();
+    recovered.once('dialog', dialog => dialog.accept());
+    await recovered.getByRole('button', {name: '移除来源 测试来源'}).click();
+    const empty = await mountManagement(await retire(recovered));
+    await empty.locator('#sourceList').getByText('尚未添加来源').waitFor();
+    const cleared = await empty.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+    assert.deepEqual(cleared.state['sources/index'], []);
+    assert.deepEqual(JSON.parse(cleared.configuration.provider_origins), []);
+    assert.equal(cleared.state['sources/pending'], undefined);
+    assert.equal(cleared.configurationSaves, 0);
+    await empty.close();
+  }
+  await verifyConfigurationReload();
+
   const page = await context.newPage();
   await page.goto(pathToFileURL(managementPage).href);
   await page.addStyleTag({path: managementStyle});
-  const signedScript = await readFile(managementScript);
   await page.addScriptTag({url: `data:text/javascript;base64,${signedScript.toString('base64')}`});
   await page.locator('#view-sources').waitFor({state: 'visible'});
   await page.locator('#addSource').click();
@@ -349,11 +449,26 @@ try {
   assert.equal(await page.locator('#networkPathValue').textContent(), '通过代理内核');
   await page.evaluate(() => globalThis.__connectAcceptanceFailNextStateWrite());
   await page.locator('#save').click();
-  await page.locator('#notice').getByText('来源未保存，已恢复先前配置', {exact: false}).waitFor();
+  await page.locator('#notice').getByText('来源未保存，原配置未更改', {exact: false}).waitFor();
   const failedSave = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
-  assert.deepEqual(failedSave.configuration, {provider_origins: '[]'});
-  assert.deepEqual(failedSave.state['sources/index'], []);
+  assert.deepEqual(failedSave.configuration, {});
+  assert.equal(failedSave.configurationSaves, 0);
+  assert.equal(failedSave.state['sources/index'], undefined);
+  assert.equal(failedSave.state['sources/pending'], undefined);
   assert.equal(await page.locator('#view-source').isVisible(), true);
+  await page.evaluate(() => {
+    const save = znetPlugin.configuration.save;
+    znetPlugin.configuration.save = async () => {
+      znetPlugin.configuration.save = save;
+      throw new Error('configuration rejected');
+    };
+  });
+  await page.locator('#save').click();
+  await page.locator('#notice').getByText('保存来源配置失败', {exact: false}).waitFor();
+  const refused = await page.evaluate(() => globalThis.__connectAcceptanceSnapshot());
+  assert.equal(refused.configurationSaves, 0);
+  assert.equal(refused.state['sources/pending'], undefined);
+  assert.equal(refused.state['sources/index'], undefined);
   await page.locator('#save').click();
   await page.locator('#continueAccount').waitFor({state: 'visible'});
   assert.equal(await page.locator('#serviceTitle').textContent(), '服务已确认');

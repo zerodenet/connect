@@ -263,6 +263,7 @@
       };
 
       function validateSources(nextSources) {
+        if (!Array.isArray(nextSources)) throw new Error('Connect 来源列表格式无效。');
         if (nextSources.length > 16) throw new Error('Connect 最多支持 16 个来源。');
         const ids = new Set();
         const origins = new Set();
@@ -280,25 +281,60 @@
         return [...origins];
       }
 
-      async function saveSources(nextSources, forceConfiguration = false) {
-        const origins = validateSources(nextSources);
-        const originsChanged = forceConfiguration || JSON.stringify(validateSources(sources)) !== JSON.stringify(origins);
-        let current = null;
-        if (originsChanged) {
-          current = await znetPlugin.configuration.get(component);
-          await znetPlugin.configuration.save(component, {provider_origins: JSON.stringify(origins)});
+      const sourceIndex = 'sources/index';
+      const pendingSources = 'sources/pending';
+      const encodeState = value => value == null ? null : utf8Base64(JSON.stringify(value));
+      async function updateSources(key, expected, updates) {
+        const applied = await sdk('plugin.storage.write', 'self', 'storage_compare_exchange', {
+          key, expected: encodeState(expected), updates,
+        }, 65536);
+        if (!applied) throw new Error('其他页面正在更新来源，请重新打开 Connect 管理页。');
+      }
+
+      // Saving host configuration can retire this document without a reply.
+      // Only publish the staged index after the matching origins are committed.
+      async function finishSources(pending, origins) {
+        const stored = await stateGet(sourceIndex);
+        if (JSON.stringify(stored) !== JSON.stringify(pending.before) ||
+            origins !== JSON.stringify(validateSources(pending.next))) {
+          await updateSources(pendingSources, pending, {[pendingSources]: null});
+          throw new Error('上次来源变更未生效，已保留原列表，请重新保存。');
+        }
+        await updateSources(pendingSources, pending, {
+          [sourceIndex]: encodeState(pending.next), [pendingSources]: null,
+        });
+        sources = pending.next;
+        if (pending.legacy) {
+          await sdk('tasks.schedule', 'self', 'schedule_delete', {taskId: 'connect-sync'}, 65536).catch(() => {});
+        }
+      }
+
+      async function saveSources(nextSources, {resumeId, legacy = false} = {}) {
+        const origins = JSON.stringify(validateSources(nextSources));
+        const before = await stateGet(sourceIndex);
+        if (JSON.stringify(before ?? []) !== JSON.stringify(sources)) {
+          throw new Error('来源列表已变化，请重新打开 Connect 管理页。');
+        }
+        const current = await znetPlugin.configuration.get(component);
+        if (!legacy && current.provider_origins === origins) {
+          if (await stateGet(pendingSources)) throw new Error('来源保存尚未完成，请重新打开 Connect 管理页。');
+          await updateSources(sourceIndex, before, {[sourceIndex]: encodeState(nextSources)});
+          sources = nextSources;
+          return;
+        }
+        const pending = {before, next: nextSources, resumeId, legacy};
+        try {
+          await updateSources(pendingSources, null, {[pendingSources]: encodeState(pending)});
+        } catch (error) {
+          throw new Error(`来源未保存，原配置未更改：${error.message || '插件状态写入失败'}`);
         }
         try {
-          await statePut('sources/index', nextSources);
+          await atStage('保存来源配置', () => znetPlugin.configuration.save(component, {provider_origins: origins}));
         } catch (error) {
-          if (originsChanged) {
-            try { await znetPlugin.configuration.save(component, current); }
-            catch { throw new Error('来源未保存完整，配置回滚也失败。请保持页面打开并查看技术诊断。'); }
-            throw new Error(`来源未保存，已恢复先前配置：${error.message || '插件状态写入失败'}`);
-          }
-          throw new Error(`来源未保存：${error.message || '插件状态写入失败'}`);
+          await updateSources(pendingSources, pending, {[pendingSources]: null});
+          throw error;
         }
-        sources = nextSources;
+        await finishSources(pending, origins);
       }
 
       async function selectSource(source) {
@@ -1257,7 +1293,7 @@
             ? sources.map(item => item.id === activeSource.id ? source : item)
             : [...sources, source];
           const hasSession = editingExisting && Boolean(await sourceStateGet('session/metadata'));
-          await saveSources(next);
+          await saveSources(next, {resumeId: editingExisting ? undefined : source.id});
           activeSource = source;
           let scheduleError = null;
           if (hasSession) {
@@ -1470,14 +1506,22 @@
       }));
 
       (async () => {
+        let resumeId;
+        let recovering = false;
+        byId('addSource').disabled = true;
         try {
-          const stored = await stateGet('sources/index');
-          sources = Array.isArray(stored) ? stored : [];
-          validateSources(sources);
-          renderSourceList();
-          showView('sources');
+          const stored = (await stateGet(sourceIndex)) ?? [];
+          validateSources(stored);
+          sources = stored;
           const config = await znetPlugin.configuration.get(component);
-          if (!sources.length && config.provider_origin) {
+          const pending = await stateGet(pendingSources);
+          if (pending) {
+            recovering = true;
+            await finishSources(pending, config.provider_origins);
+            recovering = false;
+            resumeId = pending.resumeId;
+            if (!resumeId) notice('来源列表已更新。', 'success');
+          } else if (!sources.length && config.provider_origin) {
             const legacyIdentity = await stateGet('device/identity');
             const source = {
               id: legacyIdentity?.source_id || `source-${bytesToHex(randomBytes(16))}`,
@@ -1495,16 +1539,15 @@
               const value = await secretGet(key);
               if (value != null) await secretPut(sourceSecretKey(key), value);
             }
-            sources = [source];
-            await saveSources(sources, true);
-            await sdk('tasks.schedule', 'self', 'schedule_delete', {taskId: 'connect-sync'}, 65536).catch(() => {});
-          } else if (!config.provider_origins || config.provider_origins !== JSON.stringify([...new Set(sources.map(source => source.origin))])) {
-            await saveSources(sources, true);
+            await saveSources([source], {legacy: true});
+          } else if (sources.length && config.provider_origins !== JSON.stringify(validateSources(sources))) {
+            await saveSources(sources);
           }
         } catch (error) {
-          notice(sources.length
-            ? `读取来源配置时出错：${error.message || '无法读取已有设置'}。已保留本机来源，可重试或继续管理。`
-            : `${error.message || '无法读取已有设置'}；可以直接重新填写并保存。`, 'error');
+          const reason = error.message || '无法读取已有设置';
+          notice(recovering
+            ? `恢复来源时出错：${reason} 请重新打开 Connect 管理页核对。`
+            : `读取来源配置时出错：${reason}。请重新打开 Connect 管理页重试。`, 'error');
         }
         for (const source of sources) {
           const root = `source/${source.id}/messages/`;
@@ -1521,7 +1564,13 @@
         }
         renderSourceList();
         showView('sources');
-        if (initialNavigation?.route?.startsWith('messages.') && initialNavigation.reference) {
+        byId('addSource').disabled = false;
+        const resumed = resumeId && sources.find(source => source.id === resumeId);
+        if (resumed) {
+          await selectSource(resumed);
+          showView('service');
+          await runRequest('refresh', refreshStatus);
+        } else if (initialNavigation?.route?.startsWith('messages.') && initialNavigation.reference) {
           const sourceId = initialNavigation.route.slice('messages.'.length);
           const source = sources.find(item => item.id === sourceId);
           if (source) {

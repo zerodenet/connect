@@ -99,7 +99,8 @@ test('management page follows the host settings standard and exposes a progressi
   assert.ok(script.includes("znetPlugin.navigation?.initial?.()"));
   assert.ok(script.includes("route: `messages.${activeSource.id}`"));
   assert.ok(script.includes("'subscription_remove'"));
-  assert.ok(script.includes("statePut('sources/index'"));
+  assert.ok(script.includes("const sourceIndex = 'sources/index'"));
+  assert.ok(script.includes("const pendingSources = 'sources/pending'"));
   assert.ok(script.includes("code === 'communication_disabled'"));
   assert.ok(script.includes('来源已保存，但 ZBoard 尚未启用 Connect'));
   assert.ok(script.includes("code === 'permission_denied'"));
